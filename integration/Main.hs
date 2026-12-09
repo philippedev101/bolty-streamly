@@ -23,7 +23,7 @@ import           Database.Bolty.Decode             (DecodeError(..), RowDecoder,
 import           Database.Bolty.Streamly           (StreamOptions(..), defaultStreamOptions,
                                                     ResultStream(..),
                                                     withQueryStream, withBoltStream,
-                                                    withPoolStream, withSessionStream,
+                                                    withPoolStream, withRoutingStream, withSessionStream,
                                                     decodeStreamEither, decodeChunkStreamEither,
                                                     queryStream, queryStreamP,
                                                     queryStreamAs, queryStreamPAs,
@@ -731,6 +731,27 @@ advancedStreamingTests = describe "Advanced streaming capabilities" $ do
     cols `shouldBe` V.fromList ["x", "y"]
     type_ meta `shouldBe` "r"
     okAfter `shouldBe` Right (V.singleton (99 :: Int64))
+
+  it "withRoutingStream forwards ReadAccess mode and returns QueryMeta" $ do
+    cfg <- liftIO getRoutingConfig
+    rp <- liftIO $ createRoutingPool cfg defaultRoutingPoolConfig
+    ((cols, vals), meta) <- liftIO $
+      withRoutingStream defaultStreamOptions{ soFetchSize = Just 5 } rp ReadAccess
+        "UNWIND range(1, 12) AS n RETURN n" H.empty $ \rs -> do
+          xs <- Stream.fold Fold.toList (decodeStreamEither (field "n" int64) (rsFields rs) (rsRecords rs))
+          pure (rsFields rs, xs)
+    cols `shouldBe` V.fromList ["n"]
+    vals `shouldBe` map Right [1 .. 12 :: Int64]
+    type_ meta `shouldBe` "r"
+    -- Verify ReadAccess is enforced on auto-commit RUN (write must be rejected by Neo4j)
+    writeErr <- liftIO $ E.try @Error $
+      withRoutingStream defaultStreamOptions rp ReadAccess
+        "CREATE (:ShouldFailReadOnly) RETURN 1" H.empty $ \rs ->
+          Stream.fold Fold.length (rsRecords rs)
+    case writeErr of
+      Left (ResponseErrorFailure _ _) -> pure ()
+      other -> expectationFailure $ "Expected ReadAccess write rejection, got: " <> show other
+    liftIO $ destroyRoutingPool rp
 
 
 main :: IO ()

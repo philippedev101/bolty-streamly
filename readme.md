@@ -38,7 +38,7 @@ main = do
 
 ## API overview
 
-All stream-returning functions are polymorphic over `MonadIO m => Stream m ...`, so they work directly in `IO`, `BoltM`, `ReaderT`/`RIO`, or `effectful` stacks without manual hoisting.
+All stream-returning functions are polymorphic over `MonadIO m => Stream m ...` (plus `MonadCatch m` for `Stream.bracketIO`-backed pool, routing, and session streams), so they work directly in `IO`, `BoltM`, `ReaderT`/`RIO`, or `effectful` stacks without manual hoisting.
 
 ### Bracketed streaming (headers, chunks, `QueryMeta`, `DISCARD`)
 

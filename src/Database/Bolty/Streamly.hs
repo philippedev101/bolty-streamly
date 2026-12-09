@@ -108,7 +108,7 @@ import qualified Streamly.Data.Fold             as Fold
 import           Database.Bolty                 (BoltM, askConnection)
 import           Database.Bolty.AccessMode      (AccessMode(..))
 import           Database.Bolty.Connection      (fireStreamLogger, queryPIO', requestDiscardIO,
-                                                  requestPullBatchIO, requestRunStreamIO)
+                                                  requestPullBatchIO, requestRunStreamWithModeIO)
 import qualified Database.Bolty.Connection.Pipe as P
 import           Database.Bolty.Connection.Type
 import           Database.Bolty.Decode          (DecodeError, RowDecoder, decodeRow)
@@ -220,11 +220,16 @@ data Cursor = Cursor
   }
 
 openCursor :: HasCallStack => StreamOptions -> Connection -> Text -> H.HashMap Text PS.Ps -> IO Cursor
-openCursor opts conn cypher params = do
+openCursor opts conn = openCursorWithMode opts conn WriteAccess
+
+openCursorWithMode
+  :: HasCallStack
+  => StreamOptions -> Connection -> AccessMode -> Text -> H.HashMap Text PS.Ps -> IO Cursor
+openCursorWithMode opts conn accessMode cypher params = do
   let fetchSz = fromMaybe conn.fetchSize (soFetchSize opts)
   whenInvalidFetchSize fetchSz
   t0 <- getMonotonicTimeNSec
-  (runResp, isExplicit) <- requestRunStreamIO conn cypher params
+  (runResp, isExplicit) <- requestRunStreamWithModeIO conn accessMode cypher params
   ref <- newIORef CursorState
     { csHasMore = True
     , csPulled  = 0
@@ -254,7 +259,9 @@ pullNextChunk cur@Cursor{curConn, curCypher, curParams, curRunResp, curIsExplici
   if csClosed st || not (csHasMore st)
     then pure Nothing
     else do
-      (recs, hasMore, mMeta) <- requestPullBatchIO curConn curFetchSize (successQid curRunResp) curIsExplicit
+      (recs, hasMore, mMeta) <-
+        requestPullBatchIO curConn curFetchSize (successQid curRunResp) curIsExplicit
+          `onException` writeIORef curStateRef st { csHasMore = False, csClosed = True }
       let pulled' = csPulled st + V.length recs
       if hasMore
         then do
@@ -362,8 +369,19 @@ withQueryStream
   -> H.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
-withQueryStream opts conn cypher params action = MC.mask $ \restore -> do
-  cur <- liftIO $ openCursor opts conn cypher params
+withQueryStream opts conn = withQueryStreamWithMode opts conn WriteAccess
+
+withQueryStreamWithMode
+  :: (HasCallStack, MonadIO m, MonadMask m)
+  => StreamOptions
+  -> Connection
+  -> AccessMode
+  -> Text
+  -> H.HashMap Text PS.Ps
+  -> (ResultStream m -> m a)
+  -> m (a, QueryMeta)
+withQueryStreamWithMode opts conn accessMode cypher params action = MC.mask $ \restore -> do
+  cur <- liftIO $ openCursorWithMode opts conn accessMode cypher params
   a <- restore (action (cursorResultStream cur))
          `MC.onException` liftIO (void (closeCursor cur))
   mMeta <- liftIO $ closeCursor cur
@@ -415,7 +433,7 @@ withRoutingStream
   -> m (a, QueryMeta)
 withRoutingStream opts rp mode cypher params action = MC.mask $ \restore -> do
   coc <- liftIO $ acquireRoutingConnection rp mode
-  res <- restore (withQueryStream opts (cocConnection coc) cypher params action)
+  res <- restore (withQueryStreamWithMode opts (cocConnection coc) mode cypher params action)
            `MC.onException` liftIO (releaseIfReady coc)
   liftIO $ releaseIfReady coc
   pure res
@@ -449,46 +467,48 @@ withSessionStream opts Session{sPool, sBookmarks, sConfig, sTelemetrySent} mode 
 -- | Run a Cypher query and return results as a stream of records.
 --
 -- Records are fetched in Bolt @PULL@ batches without buffering the entire
--- result set in memory. Stopping early sends Bolt @DISCARD@ during stream
--- cleanup so the connection stays healthy.
+-- result set in memory. Must be called in @Ready@ or @TXready@ state.
 --
--- Must be called in @Ready@ or @TXready@ state. Note: if the returned stream
--- is never evaluated at all, prefer 'withQueryStream' for deterministic cleanup.
-queryStream :: (HasCallStack, MonadIO m, MonadCatch m) => Connection -> Text -> IO (Stream m Record)
+-- Note: because the caller retains ownership of @conn@, bare 'queryStream'
+-- does not attach a GC finalizer that writes to @conn@ asynchronously. If you
+-- may stop consuming early (e.g. via @Stream.take@) and reuse @conn@
+-- afterwards, use 'withQueryStream' or 'withBoltStream' for deterministic
+-- synchronous @DISCARD@.
+queryStream :: (HasCallStack, MonadIO m) => Connection -> Text -> IO (Stream m Record)
 queryStream conn cypher = queryStreamP conn cypher H.empty
 
 -- | Run a parameterised Cypher query and return results as a stream.
-queryStreamP :: (HasCallStack, MonadIO m, MonadCatch m) => Connection -> Text -> H.HashMap Text PS.Ps -> IO (Stream m Record)
+queryStreamP :: (HasCallStack, MonadIO m) => Connection -> Text -> H.HashMap Text PS.Ps -> IO (Stream m Record)
 queryStreamP conn cypher params = do
   cur <- openCursor defaultStreamOptions conn cypher params
-  pure $ Stream.bracketIO (pure cur) (void . closeCursor) (rsRecords . cursorResultStream)
+  pure $ rsRecords (cursorResultStream cur)
 
 -- | Run a Cypher query and decode each record using a 'RowDecoder'.
--- Throws 'Database.Bolty.Decode.DecodeError' on decode failure.
-queryStreamAs :: (HasCallStack, MonadIO m, MonadCatch m) => RowDecoder a -> Connection -> Text -> IO (Stream m a)
+-- Throws 'Database.Bolty.Decode.DecodeError' on decode failure (synchronously
+-- discarding remaining server-side rows first so the connection stays healthy).
+queryStreamAs :: (HasCallStack, MonadIO m) => RowDecoder a -> Connection -> Text -> IO (Stream m a)
 queryStreamAs decoder conn cypher = queryStreamPAs decoder conn cypher H.empty
 
 -- | Run a parameterised Cypher query and decode each record using a 'RowDecoder'.
--- Throws 'Database.Bolty.Decode.DecodeError' on decode failure.
+-- Throws 'Database.Bolty.Decode.DecodeError' on decode failure (synchronously
+-- discarding remaining server-side rows first so the connection stays healthy).
 queryStreamPAs
-  :: (HasCallStack, MonadIO m, MonadCatch m)
+  :: (HasCallStack, MonadIO m)
   => RowDecoder a -> Connection -> Text -> H.HashMap Text PS.Ps -> IO (Stream m a)
 queryStreamPAs decoder conn cypher params = do
   cur <- openCursor defaultStreamOptions conn cypher params
-  pure $ Stream.bracketIO (pure cur) (void . closeCursor) $ \c ->
-    let rs = cursorResultStream c
-    in decodeStream decoder (rsFields rs) (rsRecords rs)
+  let rs = cursorResultStream cur
+  pure $ Stream.mapM (\rec -> liftIO $ decodeOrThrow decoder (rsFields rs) rec `onException` void (closeCursor cur)) (rsRecords rs)
 
 -- | Like 'queryStreamPAs', yielding @'Either' 'DecodeError' a@ per record so
 -- callers can handle malformed rows without aborting the stream.
 queryStreamPAsEither
-  :: (HasCallStack, MonadIO m, MonadCatch m)
+  :: (HasCallStack, MonadIO m)
   => RowDecoder a -> Connection -> Text -> H.HashMap Text PS.Ps -> IO (Stream m (Either DecodeError a))
 queryStreamPAsEither decoder conn cypher params = do
   cur <- openCursor defaultStreamOptions conn cypher params
-  pure $ Stream.bracketIO (pure cur) (void . closeCursor) $ \c ->
-    let rs = cursorResultStream c
-    in decodeStreamEither decoder (rsFields rs) (rsRecords rs)
+  let rs = cursorResultStream cur
+  pure $ decodeStreamEither decoder (rsFields rs) (rsRecords rs)
 
 
 -- ---------------------------------------------------------------------------
@@ -650,7 +670,7 @@ acquireRoutingCursor
   -> IO (CheckedOutConnection, Cursor, IORef Bool)
 acquireRoutingCursor opts rp mode cypher params = mask_ $ do
   coc <- acquireRoutingConnection rp mode
-  cur <- openCursor opts (cocConnection coc) cypher params
+  cur <- openCursorWithMode opts (cocConnection coc) mode cypher params
            `onException` releaseIfReady coc
   releasedRef <- newIORef False
   pure (coc, cur, releasedRef)
@@ -854,7 +874,7 @@ commitAndRelease sBookmarks sTelemetrySent coc = mask_ $ do
   case result of
     Right () -> releaseConnection coc
     Left err -> do
-      P.tryRollback conn
+      P.tryRollback conn `onException` releaseConnectionOnError coc
       releaseIfReady coc
       throwIO err
 
