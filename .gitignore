@@ -1,3 +1,4 @@
 .stack-work/
+dist-newstyle/
+hie.yaml
 test_runs/
-*.cabal

@@ -1,0 +1,20 @@
+resolver: nightly-2026-03-06
+
+packages:
+- .
+
+extra-deps:
+- bolty-0.4.0.0
+- packstream-bolt-0.1.2.0
+- validation-selective-0.2.0.0
+- persist-1.0.0.0
+- resource-pool-0.4.0.0
+- streamly-core-0.2.3
+
+allow-newer: true
+allow-newer-deps:
+- validation-selective
+- persist
+- resource-pool
+
+system-ghc: true

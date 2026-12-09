@@ -1,5 +1,5 @@
 name:                bolty-streamly
-version:             0.2.0.0
+version:             0.3.0.0
 synopsis:            Streamly streaming interface for bolty Neo4j driver
 description: |-
   Streaming queries over Neo4j using streamly streams.
@@ -21,25 +21,11 @@ language: GHC2021
 
 default-extensions:
 - DataKinds
-- DefaultSignatures
-- DeriveAnyClass
-- DerivingVia
-- DuplicateRecordFields
-- FunctionalDependencies
-- GADTs
+- DerivingStrategies
 - LambdaCase
-- MultiWayIf
 - OverloadedRecordDot
 - OverloadedStrings
-- PartialTypeSignatures
-- RecordWildCards
 - RoleAnnotations
-- TypeFamilies
-- UnboxedSums
-- UnboxedTuples
-- UnliftedDatatypes
-- UnliftedNewtypes
-- ViewPatterns
 
 flags:
   dev:
@@ -48,14 +34,14 @@ flags:
     default: false
 
 dependencies:
-  - base               >= 4.18 && < 5
-  - bolty              >= 0.3.0.0 && < 0.4
-  - exceptions         >= 0.10 && < 0.11
-  - packstream-bolt    >= 0.1.1.0 && < 0.2
-  - streamly-core      >= 0.2  && < 0.3
-  - text               >= 2.0  && < 2.2
-  - unordered-containers >= 0.2 && < 0.3
-  - vector             >= 0.13 && < 0.14
+  - base                 >= 4.18 && < 4.22
+  - bolty                >= 0.4.0.0 && < 0.5
+  - effectful-core       >= 2.3  && < 2.8
+  - packstream-bolt      >= 0.1.1.0 && < 0.2
+  - streamly-core        >= 0.2  && < 0.3
+  - text                 >= 2.0  && < 2.2
+  - unordered-containers >= 0.2.10 && < 0.3
+  - vector               >= 0.13 && < 0.14
 
 ghc-options:
   - -Weverything
@@ -76,6 +62,13 @@ when:
 
 library:
   source-dirs: src
+  exposed-modules:
+    - Database.Bolty.Streamly
+  other-modules:
+    - Database.Bolty.Streamly.Internal.Cursor
+    - Database.Bolty.Streamly.Internal.Session
+  dependencies:
+    - exceptions         >= 0.10 && < 0.11
 
 tests:
   bolty-streamly-test:
@@ -83,7 +76,13 @@ tests:
     main: Main.hs
     dependencies:
       - bolty-streamly
+      - bytestring       >= 0.11 && < 0.13
+      - data-default     >= 0.7  && < 0.9
+      - exceptions       >= 0.10 && < 0.11
+      - mtl              >= 2.2  && < 2.4
+      - network          >= 3.1.2 && < 3.3
       - sandwich         >= 0.2  && < 0.4
+      - validation-selective >= 0.2 && < 0.3
     ghc-options:
       - -threaded
       - -rtsopts
@@ -91,8 +90,6 @@ tests:
       - -Wno-missing-export-lists
       - -Wno-missing-local-signatures
       - -Wno-monomorphism-restriction
-      - -Wno-unused-imports
-      - -Wno-unused-packages
   bolty-streamly-integration:
     source-dirs: integration
     main: Main.hs
@@ -108,5 +105,3 @@ tests:
       - -Wno-missing-export-lists
       - -Wno-missing-local-signatures
       - -Wno-monomorphism-restriction
-      - -Wno-unused-imports
-      - -Wno-unused-packages

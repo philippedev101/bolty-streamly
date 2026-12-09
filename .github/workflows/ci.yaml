@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - ghc: "9.6.7"
+            stack_yaml: stack-ghc-9.6.yaml
+          - ghc: "9.8.4"
+            stack_yaml: stack-ghc-9.8.yaml
+          - ghc: "9.10.3"
+            stack_yaml: stack.yaml
+          - ghc: "9.12.3"
+            stack_yaml: stack-ghc-9.12.yaml
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install system dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl xz-utils ca-certificates gcc g++ make libgmp-dev libtinfo-dev zlib1g-dev libffi-dev libnuma-dev
+
+      - name: Install Stack 3.11.1
+        run: |
+          curl -fsSL https://github.com/commercialhaskell/stack/releases/download/v3.11.1/stack-3.11.1-linux-x86_64.tar.gz \
+            | tar -xz -C /tmp
+          sudo install -m 0755 /tmp/stack-3.11.1-linux-x86_64/stack /usr/local/bin/stack
+
+      - name: Cache Stack dependencies
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.stack
+          key: stack-${{ matrix.ghc }}-${{ hashFiles('package.yaml', 'bolty-streamly.cabal', matrix.stack_yaml, format('{0}.lock', matrix.stack_yaml)) }}
+          restore-keys: stack-${{ matrix.ghc }}-
+
+      - name: Build and test with --flag dev (-Werror) (GHC ${{ matrix.ghc }})
+        run: |
+          stack test bolty-streamly:bolty-streamly-test --flag bolty-streamly:dev --stack-yaml ${{ matrix.stack_yaml }} --no-nix --no-system-ghc
+          stack build bolty-streamly:bolty-streamly-integration --no-run-tests --flag bolty-streamly:dev --stack-yaml ${{ matrix.stack_yaml }} --no-nix --no-system-ghc
+
+      - name: Check cabal sync, Haddock, and sdist
+        if: matrix.stack_yaml == 'stack.yaml'
+        run: |
+          git diff -I '^-- This file has been generated' --exit-code bolty-streamly.cabal
+          stack haddock --no-haddock-deps --flag bolty-streamly:dev --stack-yaml ${{ matrix.stack_yaml }} --no-nix --no-system-ghc
+          stack sdist . --stack-yaml ${{ matrix.stack_yaml }} --no-nix --no-system-ghc
