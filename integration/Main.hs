@@ -104,17 +104,21 @@ streamingTests = describe "Streaming queries" $ do
       s <- queryStream p "RETURN 42 AS answer"
       Stream.fold Fold.toList s
     length result `shouldBe` 1
-    case asInt (V.head (head result)) of
-      Just n  -> n `shouldBe` 42
-      Nothing -> expectationFailure "Expected 42"
+    case result of
+      (row:_) -> case asInt (V.head row) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      [] -> expectationFailure "Expected 1 row"
 
   it "queryStreamP passes parameters" $ do
     result <- liftIO $ withConn $ \p -> do
       s <- queryStreamP p "RETURN $x AS val" (H.singleton "x" (PsInteger 99))
       Stream.fold Fold.toList s
-    case asInt (V.head (head result)) of
-      Just n  -> n `shouldBe` 99
-      Nothing -> expectationFailure "Expected 99"
+    case result of
+      (row:_) -> case asInt (V.head row) of
+        Just n  -> n `shouldBe` 99
+        Nothing -> expectationFailure "Expected 99"
+      [] -> expectationFailure "Expected 1 row"
 
   it "queryStreamP with list parameter" $ do
     result <- liftIO $ withConn $ \p -> do
@@ -216,9 +220,11 @@ poolStreamTests = describe "Pool-based streaming" $ do
     pool <- liftIO $ createPool cfg defaultPoolConfig
     result <- liftIO $ Stream.fold Fold.toList $
       poolStreamP pool "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
-    case asInt (V.head (head result)) of
-      Just n  -> n `shouldBe` 42
-      Nothing -> expectationFailure "Expected 42"
+    case result of
+      (row:_) -> case asInt (V.head row) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      [] -> expectationFailure "Expected 1 row"
     liftIO $ destroyPool pool
 
   it "poolStream works with empty result" $ do
@@ -275,9 +281,11 @@ routingStreamTests = describe "Routing pool streaming" $ do
     result <- liftIO $ Stream.fold Fold.toList $
       routingStreamP rp ReadAccess "RETURN $x AS n"
         (H.singleton "x" (PsInteger 99))
-    case asInt (V.head (head result)) of
-      Just n  -> n `shouldBe` 99
-      Nothing -> expectationFailure "Expected 99"
+    case result of
+      (row:_) -> case asInt (V.head row) of
+        Just n  -> n `shouldBe` 99
+        Nothing -> expectationFailure "Expected 99"
+      [] -> expectationFailure "Expected 1 row"
     liftIO $ destroyRoutingPool rp
 
   it "routingStream handles large results" $ do
@@ -311,9 +319,11 @@ sessionStreamTests = describe "Session streaming" $ do
     session <- liftIO $ createSession pool defaultSessionConfig
     result <- liftIO $ Stream.fold Fold.toList $
       sessionReadStreamP session "RETURN $x AS n" (H.singleton "x" (PsInteger 42))
-    case asInt (V.head (head result)) of
-      Just n  -> n `shouldBe` 42
-      Nothing -> expectationFailure "Expected 42"
+    case result of
+      (row:_) -> case asInt (V.head row) of
+        Just n  -> n `shouldBe` 42
+        Nothing -> expectationFailure "Expected 42"
+      [] -> expectationFailure "Expected 1 row"
     liftIO $ destroyPool pool
 
   it "sessionWriteStream creates data and produces bookmark" $ do
@@ -344,9 +354,11 @@ sessionStreamTests = describe "Session streaming" $ do
     result <- liftIO $ Stream.fold Fold.toList $
       sessionReadStream session
         "MATCH (n:TestSessionStreamP) RETURN n.value AS v"
-    case asInt (V.head (head result)) of
-      Just n  -> n `shouldBe` 77
-      Nothing -> expectationFailure "Expected 77"
+    case result of
+      (row:_) -> case asInt (V.head row) of
+        Just n  -> n `shouldBe` 77
+        Nothing -> expectationFailure "Expected 77"
+      [] -> expectationFailure "Expected 1 row"
     -- Cleanup
     liftIO $ withConnection pool $ \p ->
       queryIO p "MATCH (n:TestSessionStreamP) DELETE n" >> pure ()

@@ -8,7 +8,7 @@ bolty's standard `query` functions buffer the entire result set into a `Vector` 
 
 bolty-streamly pulls records in bounded batches via the Bolt protocol's `PULL` mechanism and exposes them as a `MonadIO m => Stream m` (row-by-row or chunk-by-chunk), giving you constant-memory consumption regardless of result set size.
 
-Each Bolt `PULL` batch is drained off the wire before yielding its records, which gives two important properties:
+Each Bolt `PULL` batch is drained off the wire before yielding its records, which gives three important properties:
 
 - **Bolt 4+ `qid` interleaving:** inside an explicit transaction, secondary queries can be run on the same `Connection` (or `BoltM` action) between chunks or between rows while the outer stream stays open.
 - **Clean early termination (`DISCARD`):** stopping a stream early (e.g. `Stream.take`) sends Bolt `DISCARD {n = -1}` instead of closing the TCP socket, so pooled connections remain healthy and reusable.
@@ -22,6 +22,7 @@ import qualified Database.Bolty.Streamly as BoltS
 import qualified Streamly.Data.Stream    as Stream
 import qualified Streamly.Data.Fold      as Fold
 import           Data.Default            (def)
+import           Validation              (Validation(..))
 
 main :: IO ()
 main = do
@@ -91,7 +92,7 @@ decodeChunkStream       :: MonadIO m => RowDecoder a -> Vector Text -> Stream m 
 
 Streams from pool, routing, and session functions are ordinary values that acquire resources when consumption begins and release them (with `DISCARD` if stopped early) when consumption ends or errors:
 
-- **Direct connection:** `queryStream`, `queryStreamP`, `queryStreamAs`, `queryStreamPAs`, `queryStreamPAsEither`
+- **Direct connection:** `queryStream`, `queryStreamP`, `queryStreamAs`, `queryStreamPAs`, `queryStreamPAsEither` (caller-owned `Connection`; use `withQueryStream` or `withBoltStream` when stopping early to guarantee `DISCARD` before reusing the connection)
 - **Connection pool:** `poolStream`, `poolStreamP`, `poolStreamAs`, `poolStreamPAs`, `poolStreamPAsEither`, `poolChunkStreamP`
 - **Routing pool:** `routingStream`, `routingStreamP`, `routingStreamAs`, `routingStreamPAs`, `routingStreamPAsEither`
 - **Session (causal consistency):** `sessionReadStream`, `sessionReadStreamP`, `sessionReadStreamAs`, `sessionReadStreamPAs`, `sessionReadStreamPAsEither`, `sessionWriteStream`, `sessionWriteStreamP`, `sessionWriteStreamAs`, `sessionWriteStreamPAs`, `sessionWriteStreamPAsEither`
@@ -135,7 +136,7 @@ pullStream :: Connection -> IO (Stream IO Record)
 
 ## Supported GHC versions
 
-9.6.7, 9.8.4, 9.10.3, 9.12.3
+9.6.7, 9.8.4, 9.10.3, 9.12.3, 9.12.4
 
 ## License
 

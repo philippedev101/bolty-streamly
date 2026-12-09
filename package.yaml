@@ -1,5 +1,5 @@
 name:                bolty-streamly
-version:             0.1.0.2
+version:             0.2.0.0
 synopsis:            Streamly streaming interface for bolty Neo4j driver
 description: |-
   Streaming queries over Neo4j using streamly streams.
@@ -12,8 +12,8 @@ maintainer:          philippedev101@gmail.com
 copyright:           (c) 2023-2026 philippedev101
 category:            Database
 license-file:        LICENSE
-tested-with:         GHC == 9.6.7 || == 9.8.4 || == 9.10.3 || == 9.12.3
-extra-source-files:
+tested-with:         GHC == 9.6.7 || == 9.8.4 || == 9.10.3 || == 9.12.3 || == 9.12.4
+extra-doc-files:
 - readme.md
 - changelog.md
 
@@ -49,9 +49,9 @@ flags:
 
 dependencies:
   - base               >= 4.18 && < 5
-  - bolty              >= 0.2.0.0 && < 0.3
+  - bolty              >= 0.3.0.0 && < 0.4
   - exceptions         >= 0.10 && < 0.11
-  - packstream-bolt    >= 0.1  && < 0.2
+  - packstream-bolt    >= 0.1.1.0 && < 0.2
   - streamly-core      >= 0.2  && < 0.3
   - text               >= 2.0  && < 2.2
   - unordered-containers >= 0.2 && < 0.3
@@ -83,7 +83,7 @@ tests:
     main: Main.hs
     dependencies:
       - bolty-streamly
-      - sandwich
+      - sandwich         >= 0.2  && < 0.4
     ghc-options:
       - -threaded
       - -rtsopts
@@ -98,9 +98,9 @@ tests:
     main: Main.hs
     dependencies:
       - bolty-streamly
-      - data-default
-      - sandwich
-      - validation-selective
+      - data-default     >= 0.7  && < 0.9
+      - sandwich         >= 0.2  && < 0.4
+      - validation-selective >= 0.2 && < 0.3
     ghc-options:
       - -threaded
       - -rtsopts

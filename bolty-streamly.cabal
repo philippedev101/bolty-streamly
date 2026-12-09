@@ -1,11 +1,11 @@
-cabal-version: 1.12
+cabal-version: 1.18
 
 -- This file has been generated from package.yaml by hpack version 0.38.1.
 --
 -- see: https://github.com/sol/hpack
 
 name:           bolty-streamly
-version:        0.1.0.2
+version:        0.2.0.0
 synopsis:       Streamly streaming interface for bolty Neo4j driver
 description:    Streaming queries over Neo4j using streamly streams.
                 Wraps bolty's query functions with streamly's Stream type for
@@ -20,8 +20,8 @@ license:        Apache-2.0
 license-file:   LICENSE
 build-type:     Simple
 tested-with:
-    GHC == 9.6.7 || == 9.8.4 || == 9.10.3 || == 9.12.3
-extra-source-files:
+    GHC == 9.6.7 || == 9.8.4 || == 9.10.3 || == 9.12.3 || == 9.12.4
+extra-doc-files:
     readme.md
     changelog.md
 
@@ -65,9 +65,9 @@ library
   ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe
   build-depends:
       base >=4.18 && <5
-    , bolty >=0.2.0.0 && <0.3
+    , bolty >=0.3.0.0 && <0.4
     , exceptions ==0.10.*
-    , packstream-bolt ==0.1.*
+    , packstream-bolt >=0.1.1.0 && <0.2
     , streamly-core ==0.2.*
     , text >=2.0 && <2.2
     , unordered-containers ==0.2.*
@@ -107,16 +107,16 @@ test-suite bolty-streamly-integration
   ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-unused-imports -Wno-unused-packages
   build-depends:
       base >=4.18 && <5
-    , bolty >=0.2.0.0 && <0.3
+    , bolty >=0.3.0.0 && <0.4
     , bolty-streamly
-    , data-default
+    , data-default >=0.7 && <0.9
     , exceptions ==0.10.*
-    , packstream-bolt ==0.1.*
-    , sandwich
+    , packstream-bolt >=0.1.1.0 && <0.2
+    , sandwich >=0.2 && <0.4
     , streamly-core ==0.2.*
     , text >=2.0 && <2.2
     , unordered-containers ==0.2.*
-    , validation-selective
+    , validation-selective ==0.2.*
     , vector ==0.13.*
   default-language: GHC2021
   if flag(dev)
@@ -153,11 +153,11 @@ test-suite bolty-streamly-test
   ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction -Wno-unused-imports -Wno-unused-packages
   build-depends:
       base >=4.18 && <5
-    , bolty >=0.2.0.0 && <0.3
+    , bolty >=0.3.0.0 && <0.4
     , bolty-streamly
     , exceptions ==0.10.*
-    , packstream-bolt ==0.1.*
-    , sandwich
+    , packstream-bolt >=0.1.1.0 && <0.2
+    , sandwich >=0.2 && <0.4
     , streamly-core ==0.2.*
     , text >=2.0 && <2.2
     , unordered-containers ==0.2.*
