@@ -6,7 +6,13 @@ Streaming interface for the [bolty](https://github.com/philippedev101/bolty) Neo
 
 bolty's standard `query` functions buffer the entire result set into a `Vector` before returning. For large result sets (millions of rows, graph traversals, data exports), this can use a lot of memory.
 
-bolty-streamly yields records **one at a time** as they arrive from the server, giving you constant-memory consumption regardless of result set size. Records are pulled from Neo4j in batches via the BOLT protocol's PULL mechanism, but exposed as a single `Stream IO` — you never have to think about batching.
+bolty-streamly pulls records in bounded batches via the Bolt protocol's `PULL` mechanism and exposes them as a `MonadIO m => Stream m` (row-by-row or chunk-by-chunk), giving you constant-memory consumption regardless of result set size.
+
+Each Bolt `PULL` batch is drained off the wire before yielding its records, which gives two important properties:
+
+- **Bolt 4+ `qid` interleaving:** inside an explicit transaction, secondary queries can be run on the same `Connection` (or `BoltM` action) between chunks or between rows while the outer stream stays open.
+- **Clean early termination (`DISCARD`):** stopping a stream early (e.g. `Stream.take`) sends Bolt `DISCARD {n = -1}` instead of closing the TCP socket, so pooled connections remain healthy and reusable.
+- **Full observability:** streaming queries fire `Config.queryLogger` and `Config.notificationHandler` on completion (including after `DISCARD`).
 
 ## Quick start
 
@@ -32,99 +38,90 @@ main = do
 
 ## API overview
 
-The module exposes four levels of streaming, each with variants for parameters (`P`) and typed decoding (`As`).
+All stream-returning functions are polymorphic over `MonadIO m => Stream m ...`, so they work directly in `IO`, `BoltM`, `ReaderT`/`RIO`, or `effectful` stacks without manual hoisting.
 
-Streams from pool, routing, and session functions are ordinary values — you can store them, pass them around, and compose them freely. Connection lifetime is tied to the stream via `bracketIO`: the connection is acquired when consumption begins and released when the stream completes or errors.
+### Bracketed streaming (headers, chunks, `QueryMeta`, `DISCARD`)
 
-### Direct connection
-
-Use when you manage the connection yourself:
+When you need column names (`rsFields`), batch-level chunks (`rsChunks`), final `QueryMeta` / `QueryStats`, per-query `soFetchSize`, or deterministic `DISCARD` cleanup even if the stream is not consumed:
 
 ```haskell
--- Raw records
-queryStream   :: Connection -> Text -> IO (Stream IO Record)
-queryStreamP  :: Connection -> Text -> HashMap Text Ps -> IO (Stream IO Record)
+data StreamOptions = StreamOptions
+  { soFetchSize :: !(Maybe Int64) -- ^ Override PULL batch size (> 0 or -1)
+  }
 
--- Decoded records (throws DecodeError on failure)
-queryStreamAs  :: RowDecoder a -> Connection -> Text -> IO (Stream IO a)
-queryStreamPAs :: RowDecoder a -> Connection -> Text -> HashMap Text Ps -> IO (Stream IO a)
+data ResultStream m = ResultStream
+  { rsFields  :: !(Vector Text)
+  , rsChunks  :: !(Stream m (Vector Record))
+  , rsRecords :: !(Stream m Record)
+  }
+
+withQueryStream   :: (MonadIO m, MonadMask m) => StreamOptions -> Connection  -> Text -> HashMap Text Ps -> (ResultStream m -> m a) -> m (a, QueryMeta)
+withBoltStream    ::                             StreamOptions                -> Text -> HashMap Text Ps -> (ResultStream BoltM -> BoltM a) -> BoltM (a, QueryMeta)
+withPoolStream    :: (MonadIO m, MonadMask m) => StreamOptions -> BoltPool    -> Text -> HashMap Text Ps -> (ResultStream m -> m a) -> m (a, QueryMeta)
+withRoutingStream :: (MonadIO m, MonadMask m) => StreamOptions -> RoutingPool -> AccessMode -> Text -> HashMap Text Ps -> (ResultStream m -> m a) -> m (a, QueryMeta)
+withSessionStream :: (MonadIO m, MonadMask m) => StreamOptions -> Session     -> AccessMode -> Text -> HashMap Text Ps -> (ResultStream m -> m a) -> m (a, QueryMeta)
 ```
 
-### Connection pool
-
-Acquires a pooled connection when the stream is consumed and returns it when the stream finishes:
+Example: streaming chunks in `BoltM` inside an explicit read transaction while running secondary enrichment queries on the same connection:
 
 ```haskell
-poolStream   :: BoltPool -> Text -> Stream IO Record
-poolStreamP  :: BoltPool -> Text -> HashMap Text Ps -> Stream IO Record
-poolStreamAs :: RowDecoder a -> BoltPool -> Text -> Stream IO a
-poolStreamPAs :: RowDecoder a -> BoltPool -> Text -> HashMap Text Ps -> Stream IO a
+Bolt.withReadTransaction' pool $ \conn -> Bolt.runBolt conn $ do
+  (results, meta) <- BoltS.withBoltStream
+    BoltS.defaultStreamOptions{ BoltS.soFetchSize = Just 100 }
+    "MATCH (p:Person) RETURN p.id AS id"
+    mempty
+    $ \rs -> do
+        let decodedChunks = BoltS.decodeChunkStreamEither (Bolt.field "id" Bolt.int64) (BoltS.rsFields rs) (BoltS.rsChunks rs)
+        Stream.fold (Fold.foldlM' enrichBatch (pure [])) decodedChunks
+  pure (results, meta)
 ```
 
-Example:
+### Composable & tolerant decoding (`Either DecodeError`)
+
+Instead of aborting the whole stream on the first malformed row, use the `Either DecodeError` combinators or `*PAsEither` variants:
 
 ```haskell
-pool <- Bolt.createPool vc Bolt.defaultPoolConfig
-
-let people = BoltS.poolStreamAs personDecoder pool "MATCH (p:Person) RETURN p.name, p.age"
-Stream.mapM_ print people
-
-Bolt.destroyPool pool
+decodeStreamEither      :: Monad m   => RowDecoder a -> Vector Text -> Stream m Record -> Stream m (Either DecodeError a)
+decodeStream            :: MonadIO m => RowDecoder a -> Vector Text -> Stream m Record -> Stream m a
+decodeChunkStreamEither :: Monad m   => RowDecoder a -> Vector Text -> Stream m (Vector Record) -> Stream m (Vector (Either DecodeError a))
+decodeChunkStream       :: MonadIO m => RowDecoder a -> Vector Text -> Stream m (Vector Record) -> Stream m (Vector a)
 ```
 
-### Routing pool (clusters)
+### Pure stream entry points (`bracketIO`)
 
-Routes queries to the appropriate cluster member based on access mode:
+Streams from pool, routing, and session functions are ordinary values that acquire resources when consumption begins and release them (with `DISCARD` if stopped early) when consumption ends or errors:
 
-```haskell
-routingStream   :: RoutingPool -> AccessMode -> Text -> Stream IO Record
-routingStreamP  :: RoutingPool -> AccessMode -> Text -> HashMap Text Ps -> Stream IO Record
-routingStreamAs :: RowDecoder a -> RoutingPool -> AccessMode -> Text -> Stream IO a
-routingStreamPAs :: RowDecoder a -> RoutingPool -> AccessMode -> Text -> HashMap Text Ps -> Stream IO a
-```
+- **Direct connection:** `queryStream`, `queryStreamP`, `queryStreamAs`, `queryStreamPAs`, `queryStreamPAsEither`
+- **Connection pool:** `poolStream`, `poolStreamP`, `poolStreamAs`, `poolStreamPAs`, `poolStreamPAsEither`, `poolChunkStreamP`
+- **Routing pool:** `routingStream`, `routingStreamP`, `routingStreamAs`, `routingStreamPAs`, `routingStreamPAsEither`
+- **Session (causal consistency):** `sessionReadStream`, `sessionReadStreamP`, `sessionReadStreamAs`, `sessionReadStreamPAs`, `sessionReadStreamPAsEither`, `sessionWriteStream`, `sessionWriteStreamP`, `sessionWriteStreamAs`, `sessionWriteStreamPAs`, `sessionWriteStreamPAsEither`
 
-Example:
+### Batched streaming writes (`UNWIND`)
 
-```haskell
-let results = BoltS.routingStreamAs decoder routingPool ReadAccess "MATCH (n) RETURN n"
-items <- Stream.fold Fold.toList results
-```
-
-### Session (causal consistency)
-
-Runs streaming queries inside managed transactions with automatic bookmark tracking and read/write routing:
+For constant-memory bulk ingestion from a stream into Neo4j:
 
 ```haskell
-sessionReadStream    :: Session -> Text -> Stream IO Record
-sessionWriteStream   :: Session -> Text -> Stream IO Record
-sessionReadStreamAs  :: RowDecoder a -> Session -> Text -> Stream IO a
-sessionWriteStreamAs :: RowDecoder a -> Session -> Text -> Stream IO a
--- + P variants for parameters
+writeBatches  :: MonadIO m => Int -> Connection -> Text -> Text -> Stream m Ps -> m Int
+writeBatchesP :: MonadIO m => Int -> Connection -> Text -> Text -> HashMap Text Ps -> Stream m Ps -> m Int
 ```
 
 Example:
 
 ```haskell
-session <- Bolt.createSession pool Bolt.defaultSessionConfig
-
--- Write some data
-Stream.fold Fold.drain $
-  BoltS.sessionWriteStream session "CREATE (p:Person {name: 'Alice'})"
-
--- Read it back (guaranteed to see Alice via bookmarks)
-Stream.mapM_ print $
-  BoltS.sessionReadStreamAs personDecoder session "MATCH (p:Person) RETURN p.name, p.age"
+written <- Bolt.withTransaction' pool $ \conn ->
+  BoltS.writeBatches 500 conn
+    "UNWIND $batch AS row CREATE (:Event {id: row})"
+    "batch"
+    eventStream
 ```
 
-## Low-level: pullStream
+### Low-level: `pullStream`
 
-If you need to run a query with custom RUN parameters and then stream the PULL phase yourself:
+If you manually sent a low-level `requestResponseRunIO` and want to stream the `PULL` phase directly:
 
 ```haskell
 pullStream :: Connection -> IO (Stream IO Record)
 ```
-
-This expects the connection to already be in `Streaming` or `TXstreaming` state (after a RUN has been acknowledged). It handles PULL batching and state transitions automatically.
 
 ## Naming convention
 
@@ -132,8 +129,9 @@ This expects the connection to already be in `Streaming` or `TXstreaming` state 
 |---|---|
 | *(none)* | No parameters, raw `Record` stream |
 | `P` | With parameters (`HashMap Text Ps`) |
-| `As` | Decoded via `RowDecoder a`, no parameters |
-| `PAs` | Decoded via `RowDecoder a`, with parameters |
+| `As` | Decoded via `RowDecoder a` (throws on error), no parameters |
+| `PAs` | Decoded via `RowDecoder a` (throws on error), with parameters |
+| `PAsEither` | Decoded via `RowDecoder a` as `Either DecodeError a`, with parameters |
 
 ## Supported GHC versions
 

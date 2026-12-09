@@ -4,6 +4,8 @@ import           Test.Sandwich
 
 import           Control.Monad.IO.Class            (liftIO)
 import           Data.Default                      (def)
+import           Data.Either                       (isLeft)
+import           Data.IORef                        (modifyIORef', newIORef, readIORef)
 import qualified Data.HashMap.Lazy                 as H
 import qualified Data.Text                         as T
 import qualified Data.Vector                       as V
@@ -18,14 +20,20 @@ import           Data.Int                          (Int64)
 import qualified Control.Exception                 as E
 import           Database.Bolty.Decode             (DecodeError(..), RowDecoder, column,
                                                     field, int64, text)
-import           Database.Bolty.Streamly           (queryStream, queryStreamP,
+import           Database.Bolty.Streamly           (StreamOptions(..), defaultStreamOptions,
+                                                    ResultStream(..),
+                                                    withQueryStream, withBoltStream,
+                                                    withPoolStream, withSessionStream,
+                                                    decodeStreamEither, decodeChunkStreamEither,
+                                                    queryStream, queryStreamP,
                                                     queryStreamAs, queryStreamPAs,
-                                                    poolStream, poolStreamP,
-                                                    poolStreamAs, poolStreamPAs,
+                                                    poolStream, poolStreamP, poolChunkStreamP,
+                                                    poolStreamAs, poolStreamPAs, poolStreamPAsEither,
                                                     routingStream, routingStreamP,
                                                     sessionReadStream, sessionReadStreamP,
                                                     sessionWriteStream, sessionWriteStreamP,
-                                                    sessionReadStreamAs, sessionWriteStreamAs)
+                                                    sessionReadStreamAs, sessionWriteStreamAs,
+                                                    writeBatches, writeBatchesP)
 import qualified Streamly.Data.Stream              as Stream
 import qualified Streamly.Data.Fold                as Fold
 
@@ -516,6 +524,215 @@ streamCleanupAuditTests = describe "Stream cleanup & audit regressions" $ do
     liftIO $ destroyPool pool
 
 
+-- ================================================================
+-- Advanced streaming capabilities (headers/meta, DISCARD reuse,
+-- per-query fetchSize, Either decoding, Bolt 4+ qid interleaving,
+-- queryLogger, writeBatches)
+-- ================================================================
+
+advancedStreamingTests :: TopSpec
+advancedStreamingTests = describe "Advanced streaming capabilities" $ do
+
+  it "withPoolStream exposes rsFields, returns QueryMeta, and fires queryLogger" $ do
+    logsRef <- liftIO $ newIORef ([] :: [(QueryLog, QueryMeta)])
+    rawCfg <- liftIO testConfig
+    let cfgWithLog = rawCfg { queryLogger = Just (\ql qm -> modifyIORef' logsRef ((ql, qm) :)) }
+    vc <- liftIO $ case validateConfig cfgWithLog of
+      Val.Failure errs -> fail $ "Config invalid: " <> show errs
+      Val.Success c    -> pure c
+    pool <- liftIO $ createPool vc defaultPoolConfig
+    ((cols, vals), meta) <- liftIO $
+      withPoolStream defaultStreamOptions pool "UNWIND [10, 20, 30] AS n RETURN n, n * 2 AS doubled" H.empty $ \rs -> do
+        rows <- Stream.fold Fold.toList $
+          decodeStreamEither ((,) <$> field "n" int64 <*> field "doubled" int64) (rsFields rs) (rsRecords rs)
+        pure (rsFields rs, rows)
+    cols `shouldBe` V.fromList ["n", "doubled"]
+    vals `shouldBe` [Right (10, 20), Right (20, 40), Right (30, 60)]
+    type_ meta `shouldBe` "r"
+    logs <- liftIO $ readIORef logsRef
+    length logs `shouldBe` 1
+    case logs of
+      [(ql, _)] -> qlRowCount ql `shouldBe` 3
+      _         -> expectationFailure "Expected exactly 1 QueryLog entry"
+    liftIO $ destroyPool pool
+
+  it "early Stream.take sends DISCARD and reuses the exact same pooled connection" $ do
+    logsRef <- liftIO $ newIORef ([] :: [QueryLog])
+    rawCfg <- liftIO testConfig
+    let cfgWithLog = rawCfg { queryLogger = Just (\ql _ -> modifyIORef' logsRef (ql :)) }
+    vc <- liftIO $ case validateConfig cfgWithLog of
+      Val.Failure errs -> fail $ "Config invalid: " <> show errs
+      Val.Success c    -> pure c
+    let pc = defaultPoolConfig { maxConnections = 1, validationStrategy = NeverPing }
+    pool <- liftIO $ createPool vc pc
+    -- Record the connection ID before the early-stopped stream
+    connIdBefore <- liftIO $ withConnection pool (pure . connectionId)
+    -- Stream 500 rows in batches of 20, stop after 5 rows (server still has_more = true)
+    (taken, _meta) <- liftIO $
+      withPoolStream defaultStreamOptions{ soFetchSize = Just 20 } pool
+        "UNWIND range(1, 500) AS n RETURN n" H.empty $ \rs ->
+          Stream.fold Fold.toList $ Stream.take 5 (rsRecords rs)
+    length taken `shouldBe` 5
+    -- Connection ID after must be identical (DISCARD kept the socket alive and reusable)
+    connIdAfter <- liftIO $ withConnection pool (pure . connectionId)
+    connIdAfter `shouldBe` connIdBefore
+    -- queryLogger must have fired on DISCARD completion too
+    logs <- liftIO $ readIORef logsRef
+    length logs `shouldBe` 1
+    -- Same connection reuse check for unbracketed poolStream with Stream.take
+    taken2 <- liftIO $ Stream.fold Fold.toList $
+      Stream.take 3 $ poolChunkStreamP defaultStreamOptions{ soFetchSize = Just 10 } pool
+        "UNWIND range(1, 500) AS n RETURN n" H.empty
+    length taken2 `shouldBe` 3
+    connIdAfter2 <- liftIO $ withConnection pool (pure . connectionId)
+    connIdAfter2 `shouldBe` connIdBefore
+    liftIO $ destroyPool pool
+
+  it "soFetchSize controls PULL batch sizes and rejects invalid values" $ do
+    cfg <- liftIO getConfig
+    pool <- liftIO $ createPool cfg defaultPoolConfig
+    chunks <- liftIO $ Stream.fold Fold.toList $
+      poolChunkStreamP defaultStreamOptions{ soFetchSize = Just 17 } pool
+        "UNWIND range(1, 50) AS n RETURN n" H.empty
+    map V.length chunks `shouldBe` [17, 17, 16]
+    badRes <- liftIO $ E.try @Error $
+      withPoolStream defaultStreamOptions{ soFetchSize = Just 0 } pool "RETURN 1" H.empty $ \rs ->
+        Stream.fold Fold.length (rsRecords rs)
+    case badRes of
+      Left (WrongMessageFormat _) -> pure ()
+      other -> expectationFailure $ "Expected WrongMessageFormat for fetchSize=0, got: " <> show other
+    liftIO $ destroyPool pool
+
+  it "poolStreamPAsEither yields Left on malformed rows without aborting the stream" $ do
+    cfg <- liftIO getConfig
+    let pc = defaultPoolConfig { maxConnections = 1, validationStrategy = NeverPing }
+    pool <- liftIO $ createPool cfg pc
+    res <- liftIO $ Stream.fold Fold.toList $
+      poolStreamPAsEither (field "x" int64) pool "UNWIND [1, 'not_an_int', 3] AS x RETURN x" H.empty
+    length res `shouldBe` 3
+    case res of
+      [Right 1, Left err, Right 3] -> isLeft (Left err :: Either DecodeError Int64) `shouldBe` True
+      other -> expectationFailure $ "Unexpected Either stream results: " <> show other
+    -- Pool remains healthy
+    ok <- liftIO $ Stream.fold Fold.toList $
+      poolStreamAs (column 0 int64) pool "RETURN 42 AS n"
+    ok `shouldBe` [42 :: Int64]
+    liftIO $ destroyPool pool
+
+  it "withBoltStream supports interleaved secondary BoltM queries per chunk via Bolt 4+ qid" $ do
+    cfg <- liftIO getConfig
+    pool <- liftIO $ createPool cfg defaultPoolConfig
+    enriched <- liftIO $ withReadTransaction' pool $ \conn -> runBolt conn $ do
+      (vals, _meta) <- withBoltStream defaultStreamOptions{ soFetchSize = Just 5 }
+        "UNWIND range(1, 25) AS n RETURN n" H.empty $ \rs ->
+          Stream.fold (Fold.foldlM' (\acc chunk -> do
+            let ids = [ PsInteger (fromIntegral n) | Right n <- V.toList chunk ]
+            sub <- queryWith (field "y" int64) "UNWIND $ids AS x RETURN x * 10 AS y"
+                     (H.singleton "ids" (PsList (V.fromList ids)))
+            case sub of
+              Left err -> liftIO $ E.throwIO err
+              Right ys -> pure (acc <> V.toList ys)
+            ) (pure []))
+            (decodeChunkStreamEither (field "n" int64) (rsFields rs) (rsChunks rs))
+      pure vals
+    enriched `shouldBe` [10, 20 .. 250 :: Int64]
+    liftIO $ destroyPool pool
+
+  it "withBoltStream supports interleaved secondary BoltM queries per row and early stop inside a transaction" $ do
+    cfg <- liftIO getConfig
+    pool <- liftIO $ createPool cfg defaultPoolConfig
+    (perRow, afterEarlyStop) <- liftIO $ withTransaction' pool $ \conn -> runBolt conn $ do
+      -- Per-row secondary query on the same connection
+      (rowVals, _) <- withBoltStream defaultStreamOptions{ soFetchSize = Just 4 }
+        "UNWIND range(1, 12) AS n RETURN n" H.empty $ \rs ->
+          Stream.fold (Fold.foldlM' (\acc rec -> case rec of
+            Left err -> liftIO $ E.throwIO err
+            Right n  -> do
+              sub <- queryWith (field "s" int64) "RETURN $x + 100 AS s"
+                       (H.singleton "x" (PsInteger (fromIntegral n)))
+              case sub of
+                Left err -> liftIO $ E.throwIO err
+                Right ys -> pure (acc <> V.toList ys)
+            ) (pure []))
+            (decodeStreamEither (field "n" int64) (rsFields rs) (rsRecords rs))
+      -- Early stop inside tx must DISCARD cursor cleanly so subsequent queries & COMMIT succeed
+      (first7, _) <- withBoltStream defaultStreamOptions{ soFetchSize = Just 5 }
+        "UNWIND range(1, 100) AS n RETURN n" H.empty $ \rs ->
+          Stream.fold Fold.toList $ Stream.take 7 (rsRecords rs)
+      followUp <- queryWith (field "ok" int64) "RETURN $cnt AS ok"
+                    (H.singleton "cnt" (PsInteger (fromIntegral (length first7))))
+      pure (rowVals, followUp)
+    perRow `shouldBe` [101 .. 112 :: Int64]
+    afterEarlyStop `shouldBe` Right (V.singleton (7 :: Int64))
+    liftIO $ destroyPool pool
+
+  it "withSessionStream returns QueryMeta, updates bookmarks, and rolls back on exception" $ do
+    cfg <- liftIO getConfig
+    pool <- liftIO $ createPool cfg defaultPoolConfig
+    liftIO $ withConnection pool $ \c ->
+      queryIO c "MATCH (n:TestWithSessionStream) DELETE n" >> pure ()
+    session <- liftIO $ createSession pool defaultSessionConfig
+    (rows, meta) <- liftIO $
+      withSessionStream defaultStreamOptions session WriteAccess
+        "CREATE (n:TestWithSessionStream {v: 1}) RETURN n.v AS v" H.empty $ \rs ->
+          Stream.fold Fold.toList (decodeStreamEither (field "v" int64) (rsFields rs) (rsRecords rs))
+    rows `shouldBe` [Right 1]
+    fmap nodesCreated (parsedStats meta) `shouldBe` Just 1
+    bms <- liftIO $ getLastBookmarks session
+    null bms `shouldBe` False
+    -- Exception inside callback must roll back
+    errRes <- liftIO $ E.try @E.ErrorCall $
+      withSessionStream defaultStreamOptions session WriteAccess
+        "CREATE (n:TestWithSessionStream {v: 2}) RETURN n.v AS v" H.empty $ \_ ->
+          E.throwIO (E.ErrorCall "abort session stream")
+    case errRes of
+      Left _  -> pure ()
+      Right _ -> expectationFailure "Expected callback exception to propagate"
+    cnt <- liftIO $ Stream.fold Fold.toList $
+      poolStreamAs (column 0 int64) pool "MATCH (n:TestWithSessionStream) RETURN count(n) AS c"
+    cnt `shouldBe` [1 :: Int64]
+    liftIO $ withConnection pool $ \c ->
+      queryIO c "MATCH (n:TestWithSessionStream) DELETE n" >> pure ()
+    liftIO $ destroyPool pool
+
+  it "writeBatches and writeBatchesP ingest a stream in fixed-size UNWIND batches" $ do
+    cfg <- liftIO getConfig
+    pool <- liftIO $ createPool cfg defaultPoolConfig
+    liftIO $ withConnection pool $ \c ->
+      queryIO c "MATCH (n:TestWriteBatch) DELETE n" >> pure ()
+    written <- liftIO $ withTransaction' pool $ \conn ->
+      writeBatchesP 30 conn
+        "UNWIND $batch AS v CREATE (:TestWriteBatch {v: v, tag: $tag})"
+        "batch"
+        (H.singleton "tag" (PsString "bulk"))
+        (Stream.fromList [PsInteger (fromIntegral n) | n <- [1 :: Int .. 125]])
+    written `shouldBe` 125
+    cnt <- liftIO $ Stream.fold Fold.toList $
+      poolStreamAs (column 0 int64) pool
+        "MATCH (n:TestWriteBatch {tag: 'bulk'}) RETURN count(n) AS c"
+    cnt `shouldBe` [125 :: Int64]
+    -- Invalid batch size rejected
+    badRes <- liftIO $ E.try @Error $ withConnection pool $ \conn ->
+      writeBatches 0 conn "UNWIND $batch AS x RETURN x" "batch" (Stream.fromList [PsInteger 1])
+    case badRes of
+      Left (WrongMessageFormat _) -> pure ()
+      other -> expectationFailure $ "Expected WrongMessageFormat for batchSize=0, got: " <> show other
+    liftIO $ withConnection pool $ \c ->
+      queryIO c "MATCH (n:TestWriteBatch) DELETE n" >> pure ()
+    liftIO $ destroyPool pool
+
+  it "withQueryStream cleanly discards when callback never consumes the stream" $ do
+    (cols, meta, okAfter) <- liftIO $ withConn $ \conn -> do
+      (fs, qm) <- withQueryStream defaultStreamOptions{ soFetchSize = Just 10 } conn
+                    "UNWIND range(1, 50) AS x RETURN x, x + 1 AS y" H.empty $ \rs ->
+                      pure (rsFields rs)
+      after <- runBolt conn $ queryWith (field "n" int64) "RETURN 99 AS n" H.empty
+      pure (fs, qm, after)
+    cols `shouldBe` V.fromList ["x", "y"]
+    type_ meta `shouldBe` "r"
+    okAfter `shouldBe` Right (V.singleton (99 :: Int64))
+
+
 main :: IO ()
 main = runSandwichWithCommandLineArgs defaultOptions $ do
   streamingTests
@@ -528,3 +745,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   routingSessionStreamTests
   streamingDecodeTests
   streamCleanupAuditTests
+  advancedStreamingTests

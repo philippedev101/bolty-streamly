@@ -66,6 +66,7 @@ library
   build-depends:
       base >=4.18 && <5
     , bolty >=0.2.0.0 && <0.3
+    , exceptions ==0.10.*
     , packstream-bolt ==0.1.*
     , streamly-core ==0.2.*
     , text >=2.0 && <2.2
@@ -109,6 +110,7 @@ test-suite bolty-streamly-integration
     , bolty >=0.2.0.0 && <0.3
     , bolty-streamly
     , data-default
+    , exceptions ==0.10.*
     , packstream-bolt ==0.1.*
     , sandwich
     , streamly-core ==0.2.*
@@ -153,6 +155,7 @@ test-suite bolty-streamly-test
       base >=4.18 && <5
     , bolty >=0.2.0.0 && <0.3
     , bolty-streamly
+    , exceptions ==0.10.*
     , packstream-bolt ==0.1.*
     , sandwich
     , streamly-core ==0.2.*

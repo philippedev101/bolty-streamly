@@ -2,24 +2,36 @@ module Main where
 
 import           Test.Sandwich
 
-import           Database.Bolty.Streamly (Stream, queryStream, queryStreamP, pullStream,
-                                         poolStream, poolStreamP,
+import           Database.Bolty.Streamly (Stream, StreamOptions(..), defaultStreamOptions,
+                                         ResultStream(..),
+                                         withQueryStream, withBoltStream, withPoolStream,
+                                         withRoutingStream, withSessionStream,
+                                         decodeStreamEither, decodeStream,
+                                         decodeChunkStreamEither, decodeChunkStream,
+                                         queryStream, queryStreamP, pullStream,
+                                         poolStream, poolStreamP, poolChunkStreamP,
                                          routingStream, routingStreamP,
                                          sessionReadStream, sessionReadStreamP,
                                          sessionWriteStream, sessionWriteStreamP,
-                                         queryStreamAs, queryStreamPAs,
-                                         poolStreamAs, poolStreamPAs,
-                                         routingStreamAs, routingStreamPAs,
-                                         sessionReadStreamAs, sessionReadStreamPAs,
-                                         sessionWriteStreamAs, sessionWriteStreamPAs)
-import           Database.Bolty          (BoltPool, Connection, Record, Session,
-                                         AccessMode(..))
+                                         queryStreamAs, queryStreamPAs, queryStreamPAsEither,
+                                         poolStreamAs, poolStreamPAs, poolStreamPAsEither,
+                                         routingStreamAs, routingStreamPAs, routingStreamPAsEither,
+                                         sessionReadStreamAs, sessionReadStreamPAs, sessionReadStreamPAsEither,
+                                         sessionWriteStreamAs, sessionWriteStreamPAs, sessionWriteStreamPAsEither,
+                                         writeBatches, writeBatchesP)
+import           Database.Bolty          (Bolt(..), BoltM, BoltPool, Connection, QueryMeta,
+                                         Record, Session, AccessMode(..))
 import           Data.Text              (Text)
-import           Database.Bolty.Decode   (RowDecoder, column, int64)
+import           Database.Bolty.Decode   (DecodeError(..), RowDecoder, column, field, int64)
 import           Database.Bolty.Routing  (RoutingPool)
+import           Control.Monad.IO.Class  (liftIO)
+import           Data.Either             (isLeft)
 import           Data.Int                (Int64)
 import qualified Data.HashMap.Lazy       as H
+import qualified Data.Vector             as V
 import           Data.PackStream.Ps      (Ps(..))
+import qualified Streamly.Data.Stream    as Stream
+import qualified Streamly.Data.Fold      as Fold
 
 
 -- Type-level checks: these ensure the module exports compile with
@@ -235,6 +247,74 @@ tests = describe "Database.Bolty.Streamly" $ do
   it "queryStreamAs returns IO (Stream IO a)" $ do
     let _ = queryStreamAs :: RowDecoder Int64 -> Connection -> Text -> IO (Stream IO Int64)
     pure ()
+
+  -- New general streaming capabilities (options, bracketed headers/meta,
+  -- Either decoding, BoltM / MonadIO polymorphism, chunks, writeBatches)
+
+  it "defaultStreamOptions has Nothing fetchSize" $ do
+    soFetchSize defaultStreamOptions `shouldBe` Nothing
+
+  it "bracketed stream functions have expected polymorphic types" $ do
+    let _ = withQueryStream :: StreamOptions -> Connection -> Text -> H.HashMap Text Ps
+                            -> (ResultStream IO -> IO Int) -> IO (Int, QueryMeta)
+        _ = withBoltStream  :: StreamOptions -> Text -> H.HashMap Text Ps
+                            -> (ResultStream BoltM -> BoltM Int) -> BoltM (Int, QueryMeta)
+        _ = withPoolStream  :: StreamOptions -> BoltPool -> Text -> H.HashMap Text Ps
+                            -> (ResultStream IO -> IO Int) -> IO (Int, QueryMeta)
+        _ = withRoutingStream :: StreamOptions -> RoutingPool -> AccessMode -> Text -> H.HashMap Text Ps
+                              -> (ResultStream IO -> IO Int) -> IO (Int, QueryMeta)
+        _ = withSessionStream :: StreamOptions -> Session -> AccessMode -> Text -> H.HashMap Text Ps
+                              -> (ResultStream IO -> IO Int) -> IO (Int, QueryMeta)
+    pure ()
+
+  it "streams are polymorphic over MonadIO m (e.g. BoltM)" $ do
+    let _ = poolStream         :: BoltPool -> Text -> Stream BoltM Record
+        _ = poolChunkStreamP   :: StreamOptions -> BoltPool -> Text -> H.HashMap Text Ps -> Stream BoltM (V.Vector Record)
+        _ = poolStreamPAsEither :: RowDecoder Int64 -> BoltPool -> Text -> H.HashMap Text Ps -> Stream BoltM (Either DecodeError Int64)
+        _ = queryStreamPAsEither :: RowDecoder Int64 -> Connection -> Text -> H.HashMap Text Ps -> IO (Stream BoltM (Either DecodeError Int64))
+        _ = routingStreamPAsEither :: RowDecoder Int64 -> RoutingPool -> AccessMode -> Text -> H.HashMap Text Ps -> Stream BoltM (Either DecodeError Int64)
+        _ = sessionReadStreamPAsEither :: RowDecoder Int64 -> Session -> Text -> H.HashMap Text Ps -> Stream BoltM (Either DecodeError Int64)
+        _ = sessionWriteStreamPAsEither :: RowDecoder Int64 -> Session -> Text -> H.HashMap Text Ps -> Stream BoltM (Either DecodeError Int64)
+        _ = writeBatches  :: Int -> Connection -> Text -> Text -> Stream BoltM Ps -> BoltM Int
+        _ = writeBatchesP :: Int -> Connection -> Text -> Text -> H.HashMap Text Ps -> Stream BoltM Ps -> BoltM Int
+    pure ()
+
+  it "decodeStreamEither decodes valid rows and yields Left on malformed rows without aborting" $ do
+    let cols = V.fromList ["n"]
+        rows = Stream.fromList
+                 [ V.singleton (BoltInteger 10)
+                 , V.singleton (BoltString "bad")
+                 , V.singleton (BoltInteger 30)
+                 ] :: Stream IO Record
+    out <- liftIO $ Stream.fold Fold.toList (decodeStreamEither (field "n" int64) cols rows)
+    length out `shouldBe` 3
+    case out of
+      [Right 10, Left err, Right 30] -> isLeft (Left err :: Either DecodeError Int64) `shouldBe` True
+      other -> expectationFailure $ "Unexpected decoded stream: " <> show other
+
+  it "decodeChunkStreamEither decodes chunks preserving both Right and Left entries" $ do
+    let cols = V.fromList ["n"]
+        chunks = Stream.fromList
+                   [ V.fromList [V.singleton (BoltInteger 1), V.singleton (BoltString "x")]
+                   , V.fromList [V.singleton (BoltInteger 2)]
+                   ] :: Stream IO (V.Vector Record)
+    out <- liftIO $ Stream.fold Fold.toList (decodeChunkStreamEither (field "n" int64) cols chunks)
+    map V.length out `shouldBe` [2, 1]
+    case out of
+      [c1, c2] -> do
+        c1 V.! 0 `shouldBe` Right 1
+        isLeft (c1 V.! 1) `shouldBe` True
+        c2 V.! 0 `shouldBe` Right 2
+      _ -> expectationFailure "Expected 2 chunks"
+
+  it "decodeStream and decodeChunkStream decode valid streams" $ do
+    let cols = V.fromList ["n"]
+        rows = Stream.fromList [V.singleton (BoltInteger 5), V.singleton (BoltInteger 6)] :: Stream IO Record
+        chunks = Stream.fromList [V.fromList [V.singleton (BoltInteger 7)]] :: Stream IO (V.Vector Record)
+    r1 <- liftIO $ Stream.fold Fold.toList (decodeStream (field "n" int64) cols rows)
+    r2 <- liftIO $ Stream.fold Fold.toList (decodeChunkStream (field "n" int64) cols chunks)
+    r1 `shouldBe` [5, 6]
+    r2 `shouldBe` [V.singleton 7]
 
 
 main :: IO ()
