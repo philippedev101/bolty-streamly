@@ -115,7 +115,7 @@ import           Database.Bolty.Decode          (DecodeError, RowDecoder, decode
 import           Database.Bolty.Message.Request (Begin(Begin), Pull(..), Request(..), TelemetryApi(..))
 import           Database.Bolty.Message.Response (Failure(..), QueryMeta, Response(..), SuccessRun,
                                                    successFields, successQid)
-import           Database.Bolty.Pool            (BoltPool, CheckedOutConnection(..),
+import           Database.Bolty.Pool            (BoltPool, CheckedOutConnection, cocConnection,
                                                   acquireConnection, releaseConnection,
                                                   releaseConnectionOnError)
 import           Database.Bolty.Record          (Record)
