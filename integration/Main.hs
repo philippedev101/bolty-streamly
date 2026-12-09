@@ -21,11 +21,11 @@ import           Database.Bolty.Decode             (DecodeError(..), RowDecoder,
 import           Database.Bolty.Streamly           (queryStream, queryStreamP,
                                                     queryStreamAs, queryStreamPAs,
                                                     poolStream, poolStreamP,
-                                                    poolStreamAs,
+                                                    poolStreamAs, poolStreamPAs,
                                                     routingStream, routingStreamP,
                                                     sessionReadStream, sessionReadStreamP,
                                                     sessionWriteStream, sessionWriteStreamP,
-                                                    sessionReadStreamAs)
+                                                    sessionReadStreamAs, sessionWriteStreamAs)
 import qualified Streamly.Data.Stream              as Stream
 import qualified Streamly.Data.Fold                as Fold
 
@@ -436,6 +436,86 @@ streamingDecodeTests = describe "Streaming decode" $ do
     liftIO $ destroyPool pool
 
 
+-- ================================================================
+-- Stream cleanup, early-stop, error-rollback, and STRING_32 tests
+-- ================================================================
+
+streamCleanupAuditTests :: TopSpec
+streamCleanupAuditTests = describe "Stream cleanup & audit regressions" $ do
+
+  it "early Stream.take on poolStream does not poison a 1-connection NeverPing pool" $ do
+    cfg <- liftIO getConfig
+    let pc = defaultPoolConfig { maxConnections = 1, validationStrategy = NeverPing }
+    pool <- liftIO $ createPool cfg pc
+    first3 <- liftIO $ Stream.fold Fold.toList $
+      Stream.take 3 $ poolStream pool "UNWIND range(1, 5000) AS n RETURN n"
+    length first3 `shouldBe` 3
+    -- Next query on the same 1-connection pool must succeed cleanly
+    nextRes <- liftIO $ Stream.fold Fold.toList $
+      poolStreamAs (column 0 int64) pool "RETURN 777 AS n"
+    nextRes `shouldBe` [777 :: Int64]
+    liftIO $ destroyPool pool
+
+  it "DecodeError mid-stream on poolStreamAs does not poison a 1-connection NeverPing pool" $ do
+    cfg <- liftIO getConfig
+    let pc = defaultPoolConfig { maxConnections = 1, validationStrategy = NeverPing }
+    pool <- liftIO $ createPool cfg pc
+    errRes <- liftIO $ E.try @DecodeError $ Stream.fold Fold.toList $
+      poolStreamAs (column 0 int64) pool "UNWIND [1, 'boom', 3] AS n RETURN n"
+    case errRes of
+      Left (TypeMismatch _ _) -> pure ()
+      other -> expectationFailure $ "Expected TypeMismatch, got: " <> show other
+    -- Pool must remain healthy for subsequent queries
+    nextRes <- liftIO $ Stream.fold Fold.toList $
+      poolStreamAs (column 0 int64) pool "RETURN 888 AS n"
+    nextRes `shouldBe` [888 :: Int64]
+    liftIO $ destroyPool pool
+
+  it "sessionWriteStreamAs rolls back (does NOT commit) when DecodeError occurs mid-stream" $ do
+    cfg <- liftIO getConfig
+    pool <- liftIO $ createPool cfg defaultPoolConfig
+    liftIO $ withConnection pool $ \p ->
+      queryIO p "MATCH (n:TestStreamRollbackOnErr) DELETE n" >> pure ()
+    session <- liftIO $ createSession pool defaultSessionConfig
+    errRes <- liftIO $ E.try @DecodeError $ Stream.fold Fold.toList $
+      sessionWriteStreamAs (column 0 int64) session
+        "CREATE (n:TestStreamRollbackOnErr {v: 1}) WITH n UNWIND [1, 'bad'] AS x RETURN x"
+    case errRes of
+      Left (TypeMismatch _ _) -> pure ()
+      other -> expectationFailure $ "Expected TypeMismatch, got: " <> show other
+    -- Node must NOT have been committed
+    cnt <- liftIO $ Stream.fold Fold.toList $
+      poolStreamAs (column 0 int64) pool "MATCH (n:TestStreamRollbackOnErr) RETURN count(n) AS c"
+    cnt `shouldBe` [0 :: Int64]
+    liftIO $ destroyPool pool
+
+  it "sessionWriteStream rolls back (does NOT commit) when stopped early with Stream.take" $ do
+    cfg <- liftIO getConfig
+    let pc = defaultPoolConfig { maxConnections = 1, validationStrategy = NeverPing }
+    pool <- liftIO $ createPool cfg pc
+    liftIO $ withConnection pool $ \p ->
+      queryIO p "MATCH (n:TestStreamRollbackOnTake) DELETE n" >> pure ()
+    session <- liftIO $ createSession pool defaultSessionConfig
+    partial <- liftIO $ Stream.fold Fold.toList $
+      Stream.take 1 $ sessionWriteStream session
+        "CREATE (n:TestStreamRollbackOnTake {v: 1}) WITH n UNWIND range(1, 50) AS x RETURN x"
+    length partial `shouldBe` 1
+    -- Early-aborted write stream must roll back and leave pool healthy
+    cnt <- liftIO $ Stream.fold Fold.toList $
+      poolStreamAs (column 0 int64) pool "MATCH (n:TestStreamRollbackOnTake) RETURN count(n) AS c"
+    cnt `shouldBe` [0 :: Int64]
+    liftIO $ destroyPool pool
+
+  it "poolStreamPAs streams STRING_32 (> 65,536 bytes) parameters and results" $ do
+    cfg <- liftIO getConfig
+    pool <- liftIO $ createPool cfg defaultPoolConfig
+    let big = T.replicate 80000 "z"
+    res <- liftIO $ Stream.fold Fold.toList $
+      poolStreamPAs (column 0 text) pool "RETURN $s AS s" (H.singleton "s" (PsString big))
+    res `shouldBe` [big]
+    liftIO $ destroyPool pool
+
+
 main :: IO ()
 main = runSandwichWithCommandLineArgs defaultOptions $ do
   streamingTests
@@ -447,3 +527,4 @@ main = runSandwichWithCommandLineArgs defaultOptions $ do
   sessionStreamTests
   routingSessionStreamTests
   streamingDecodeTests
+  streamCleanupAuditTests

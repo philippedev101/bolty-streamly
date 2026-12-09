@@ -54,7 +54,7 @@ module Database.Bolty.Streamly
   , Stream
   ) where
 
-import           Control.Exception              (throwIO, SomeException, try)
+import           Control.Exception              (onException, throwIO, SomeException, try)
 import           Data.Kind                      (Type)
 import           Data.Text                      (Text)
 import           GHC.Stack                      (HasCallStack)
@@ -80,8 +80,8 @@ import           Database.Bolty.Routing         (RoutingPool, acquireRoutingConn
 import           Database.Bolty.Session         (Session(..), SessionPool(..), SessionConfig(..),
                                                   BookmarkManager, getBookmarks, updateBookmark)
 
-import           Control.Monad                  (when)
-import           Data.IORef                     (IORef, readIORef, writeIORef)
+import           Control.Monad                  (unless, void)
+import           Data.IORef                     (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 
 
 -- ---------------------------------------------------------------------------
@@ -174,13 +174,27 @@ pullStream conn = do
             pure Nothing
 
         RIgnored -> do
-          P.reset c
+          P.safeReset c
           throwIO ResponseErrorIgnored
 
         RFailure Failure{code, message} -> do
+          st <- P.getState c
           P.setState c Failed
-          P.reset c
+          case st of
+            TXstreaming -> pure ()
+            _           -> P.safeReset c
           throwIO $ ResponseErrorFailure code message
+
+
+-- | Return a pooled connection only if it finished cleanly in 'Ready' state;
+-- otherwise destroy it so a partially-consumed ('Streaming') or broken
+-- connection never poisons the pool.
+releaseIfReady :: CheckedOutConnection -> IO ()
+releaseIfReady coc = do
+  st <- P.getState (cocConnection coc)
+  if st == Ready
+    then releaseConnection coc
+    else releaseConnectionOnError coc
 
 
 -- ---------------------------------------------------------------------------
@@ -198,7 +212,7 @@ poolStreamP :: HasCallStack => BoltPool -> Text -> H.HashMap Text PS.Ps -> Strea
 poolStreamP pool cypher params =
   Stream.bracketIO
     (acquireConnection pool)
-    releaseConnection
+    releaseIfReady
     (\coc -> Stream.concatEffect $ queryStreamP (cocConnection coc) cypher params)
 
 
@@ -212,7 +226,7 @@ poolStreamPAs :: HasCallStack => RowDecoder a -> BoltPool -> Text -> H.HashMap T
 poolStreamPAs decoder pool cypher params =
   Stream.bracketIO
     (acquireConnection pool)
-    releaseConnection
+    releaseIfReady
     (\coc -> Stream.concatEffect $ queryStreamPAs decoder (cocConnection coc) cypher params)
 
 
@@ -232,7 +246,7 @@ routingStreamP :: HasCallStack
 routingStreamP rp mode cypher params =
   Stream.bracketIO
     (acquireRoutingConnection rp mode)
-    releaseConnection
+    releaseIfReady
     (\coc -> Stream.concatEffect $ queryStreamP (cocConnection coc) cypher params)
 
 
@@ -247,7 +261,7 @@ routingStreamPAs :: HasCallStack
 routingStreamPAs decoder rp mode cypher params =
   Stream.bracketIO
     (acquireRoutingConnection rp mode)
-    releaseConnection
+    releaseIfReady
     (\coc -> Stream.concatEffect $ queryStreamPAs decoder (cocConnection coc) cypher params)
 
 
@@ -310,7 +324,10 @@ sessionStreamRaw :: HasCallStack
 sessionStreamRaw Session{sPool, sBookmarks, sConfig, sTelemetrySent} mode cypher params =
   Stream.bracketIO (sessionAcquire sPool sBookmarks sConfig sTelemetrySent mode)
                    (sessionCleanup sBookmarks sTelemetrySent)
-                   (\coc -> Stream.concatEffect $ queryStreamP (cocConnection coc) cypher params)
+                   (\(coc, completedRef) ->
+                      Stream.append
+                        (Stream.concatEffect (queryStreamP (cocConnection coc) cypher params))
+                        (Stream.concatEffect (writeIORef completedRef True >> pure Stream.nil)))
 
 
 -- | Internal: session streaming with record decoding.
@@ -319,37 +336,57 @@ sessionStreamDecoded :: HasCallStack
 sessionStreamDecoded decoder Session{sPool, sBookmarks, sConfig, sTelemetrySent} mode cypher params =
   Stream.bracketIO (sessionAcquire sPool sBookmarks sConfig sTelemetrySent mode)
                    (sessionCleanup sBookmarks sTelemetrySent)
-                   (\coc -> Stream.concatEffect $ queryStreamPAs decoder (cocConnection coc) cypher params)
+                   (\(coc, completedRef) ->
+                      Stream.append
+                        (Stream.concatEffect (queryStreamPAs decoder (cocConnection coc) cypher params))
+                        (Stream.concatEffect (writeIORef completedRef True >> pure Stream.nil)))
 
 
 -- | Acquire a session connection and begin a transaction.
+-- If BEGIN fails, destroys the checked-out connection instead of leaking it.
 sessionAcquire :: SessionPool -> BookmarkManager -> SessionConfig -> IORef Bool
-               -> AccessMode -> IO CheckedOutConnection
+               -> AccessMode -> IO (CheckedOutConnection, IORef Bool)
 sessionAcquire sPool sBookmarks sConfig _telRef mode = do
   let db = sessionDatabase sConfig
   coc <- acquireSessionConnection sPool mode
   let conn = cocConnection coc
   bms <- getBookmarks sBookmarks
-  P.beginTx conn $ Begin (V.fromList bms) Nothing H.empty mode db Nothing
-  pure coc
+  (P.beginTx conn $ Begin (V.fromList bms) Nothing H.empty mode db Nothing)
+    `onException` releaseConnectionOnError coc
+  completedRef <- newIORef False
+  pure (coc, completedRef)
 
 
--- | Commit the transaction and release the connection.
-sessionCleanup :: BookmarkManager -> IORef Bool -> CheckedOutConnection -> IO ()
-sessionCleanup sBookmarks sTelemetrySent coc = do
+-- | Commit the transaction if the stream ran to completion, or roll back /
+-- discard the connection on early stop or exception.
+sessionCleanup :: BookmarkManager -> IORef Bool -> (CheckedOutConnection, IORef Bool) -> IO ()
+sessionCleanup sBookmarks sTelemetrySent (coc, completedRef) = do
   let conn = cocConnection coc
-  result <- try $ do
-    mbBookmark <- P.commitTx conn
-    case mbBookmark of
-      Just bm -> updateBookmark sBookmarks bm
-      Nothing -> pure ()
-    sent <- readIORef sTelemetrySent
-    when (not sent) $ do
-      writeIORef sTelemetrySent True
-      P.sendTelemetry conn ManagedTransactions
-  case result of
-    Right () -> releaseConnection coc
-    Left (_ :: SomeException) -> releaseConnectionOnError coc
+  completed <- readIORef completedRef
+  st <- P.getState conn
+  if completed && st == TXready
+    then do
+      result <- try $ do
+        mbBookmark <- P.commitTx conn
+        case mbBookmark of
+          Just bm -> updateBookmark sBookmarks bm
+          Nothing -> pure ()
+        alreadySent <- atomicModifyIORef' sTelemetrySent (\s -> (True, s))
+        unless alreadySent $
+          void $ try @SomeException (P.sendTelemetry conn ManagedTransactions)
+      case result of
+        Right () -> releaseConnection coc
+        Left (_ :: SomeException) -> releaseConnectionOnError coc
+    else if st == TXready
+      then do
+        rbRes <- try @SomeException (P.rollbackTx conn)
+        case rbRes of
+          Right () -> releaseIfReady coc
+          Left _   -> releaseConnectionOnError coc
+      else
+        -- Connection is in TXstreaming, Failed, or Defunct: close it so the
+        -- server rolls back the transaction and unread wire bytes are discarded.
+        releaseConnectionOnError coc
 
 
 -- | Acquire a connection based on session pool type.
