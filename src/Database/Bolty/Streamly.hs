@@ -62,6 +62,10 @@
 --     \\rs ->
 --       Stream.fold Fold.toList
 --         (BoltS.decodeStream (Bolt.field \"id\" Bolt.int64) (BoltS.rsFields rs) (BoltS.rsRecords rs))
+--
+-- ingestEvents :: Bolt.Bolty :> es => Stream (Eff es) Ps -> Eff es Int
+-- ingestEvents evs = Bolt.withBoltTransaction $
+--   BoltS.writeBoltBatches 500 \"UNWIND $batch AS row CREATE (:Event {id: row})\" \"batch\" evs
 -- @
 module Database.Bolty.Streamly
   ( -- * Stream configuration & result handle

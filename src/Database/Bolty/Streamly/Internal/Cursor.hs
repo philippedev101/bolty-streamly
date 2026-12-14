@@ -25,6 +25,7 @@ import           Control.Exception       (SomeException, fromException, mask, ma
 import           Control.Monad           (unless, void, when)
 import           Control.Monad.Catch     (MonadMask, MonadThrow)
 import qualified Control.Monad.Catch     as MC
+import           Data.Bifunctor          (first)
 import           Data.Either             (fromRight)
 import           Data.Foldable           (forM_)
 import qualified Data.HashMap.Strict     as HM
@@ -112,7 +113,7 @@ decodeStreamEither
   -> Either DecodeError (Stream m (Either (Record, DecodeError) a))
 decodeStreamEither decoder cols recs = do
   run <- compileRowDecoder decoder cols
-  Right $ fmap (\rec -> either (\err -> Left (rec, err)) Right (run rec)) recs
+  Right $ fmap (\rec -> first (rec,) (run rec)) recs
 
 -- | Compile a t'RowDecoder' once against @cols@ and decode each chunk of
 -- records, throwing t'DecodeError' immediately on schema mismatches (even on
@@ -142,7 +143,7 @@ decodeChunkStreamEither
   -> Either DecodeError (Stream m (V.Vector (Either (Record, DecodeError) a)))
 decodeChunkStreamEither decoder cols chunks = do
   run <- compileRowDecoder decoder cols
-  Right $ fmap (V.map (\rec -> either (\err -> Left (rec, err)) Right (run rec))) chunks
+  Right $ fmap (V.map (\rec -> first (rec,) (run rec))) chunks
 
 
 -- ---------------------------------------------------------------------------

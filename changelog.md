@@ -6,9 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to the
 [Haskell Package Versioning Policy](https://pvp.haskell.org/).
 
-## 0.4.0.0 - 2026-12-13
+## 0.4.0.0 - 2026-12-14
 
 `bolty-streamly 0.4.0.0` upgrades to `bolty 0.5.0.0` and `packstream-bolt 0.2.0.0`, removes the 26 unbracketed `Stream.bracketIO` / bare stream entry points and low-level `pullStream` in favor of an exclusively deterministic bracketed streaming API, compiles `RowDecoder` column indices once per query across all stream decoders, and adds `TxConfig` / `TxOutcome` session streaming alongside pure `Bolty :> es` batched writes.
+
+Under the hood, this release migrates internal wire helpers onto `Database.Bolty.Internal` (eliminating duplicated `RUN`, logging, and routing-invalidation code), validates `StreamOptions.soFetchSize` before acquiring pooled connections or starting transactions, runs chunk decoding purely in `Either DecodeError` once per batch, and closes the `acquireBeginWithRetry` checkout window before `BEGIN`.
 
 ### Breaking
 - Upgraded to `bolty >= 0.5.0.0 && < 0.6` and `packstream-bolt >= 0.2.0.0 && < 0.3`, switched all parameter maps from `Data.HashMap.Lazy` to `Data.HashMap.Strict`, and removed `persist` from all Stack configurations.

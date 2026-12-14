@@ -16,11 +16,11 @@ import qualified Streamly.Data.Fold       as Fold
 import qualified Streamly.Data.Stream     as Stream
 
 import           Database.Bolty           (AccessMode(..), Bolt(..), Error(..), PoolConfig(..),
-                                           PoolCounters(..), QueryErrorLog(..),
-                                           RoutingPoolConfig(..), SessionConfig(..), TxConfig(..),
-                                           TxDecision(..), TxOutcome(..), ValidationStrategy(..),
-                                           createPool, createRoutingPool, createRoutingSession,
-                                           createSession, defaultPoolConfig,
+                                           PoolCounters(..), QueryErrorLog(..), QueryMeta(..),
+                                           QueryStats(..), RoutingPoolConfig(..), SessionConfig(..),
+                                           TxConfig(..), TxDecision(..), TxOutcome(..),
+                                           ValidationStrategy(..), createPool, createRoutingPool,
+                                           createRoutingSession, createSession, defaultPoolConfig,
                                            defaultRoutingPoolConfig, defaultSessionConfig,
                                            defaultTxConfig, destroyPool, destroyRoutingPool, field,
                                            getLastBookmarks, int64, poolCounters, retryConfig)
@@ -407,22 +407,27 @@ routingAndSessionWireTests = describe "Routing rpRoutingDb, invalidation & Sessi
           readIORef rSilentCalls >>= (`shouldBe` 1)
 
   it "withSessionStreamOutcome handles CommitTx, RollbackTx, server RFailure/RIgnored vs wire-drop TxCommitUnconfirmed, caught PULL error, ExceptT abort, pre-checkout soFetchSize, and routed BEGIN failover" $ liftIO $ do
-    commitModeRef <- newIORef ("ok" :: String)
-    pullFailRef   <- newIORef False
-    beginRef      <- newIORef (0 :: Int)
-    rollbackRef   <- newIORef (0 :: Int)
-    resetRef      <- newIORef (0 :: Int)
-    helloRef      <- newIORef (0 :: Int)
-    telCountRef   <- newIORef (0 :: Int)
+    commitModeRef    <- newIORef ("ok" :: String)
+    beginDropOnceRef <- newIORef True
+    pullFailRef      <- newIORef False
+    beginRef         <- newIORef (0 :: Int)
+    rollbackRef      <- newIORef (0 :: Int)
+    resetRef         <- newIORef (0 :: Int)
+    helloRef         <- newIORef (0 :: Int)
+    telCountRef      <- newIORef (0 :: Int)
     let telHints = HM.singleton "hints" (PS.PsDictionary (HM.singleton "telemetry.enabled" (PS.PsBoolean True)))
+        discardStats = HM.singleton "stats" (PS.PsDictionary (HM.singleton "nodes-created" (PS.PsInteger 3)))
         handler (0x01, _) = atomicModifyIORef' helloRef (\c -> (c + 1, ())) >> pure (MockSend [BI.RSuccess telHints])
         handler (0x0F, _) = atomicModifyIORef' resetRef (\c -> (c + 1, ())) >> pure (MockSend [BI.RSuccess HM.empty])
-        handler (0x11, _) = atomicModifyIORef' beginRef (\c -> (c + 1, ())) >> pure (MockSend [BI.RSuccess HM.empty])
+        handler (0x11, _) = do
+          _ <- atomicModifyIORef' beginRef (\c -> (c + 1, c + 1))
+          dropNow <- atomicModifyIORef' beginDropOnceRef (False,)
+          if dropNow then pure MockClose else pure (MockSend [BI.RSuccess HM.empty])
         handler (0x10, _) = pure $ MockSend [BI.RSuccess (HM.singleton "fields" (PS.PsList (V.singleton (PS.PsString "n"))))]
         handler (0x3F, _) = readIORef pullFailRef >>= \case
           True  -> pure $ MockSend [BI.RFailure (BI.Failure "Neo.ClientError.Statement.ArithmeticError" "div0")]
           False -> pure $ MockSend [BI.RRecord (V.singleton (BoltInteger 17)), BI.RSuccess (HM.singleton "has_more" (PS.PsBoolean True))]
-        handler (0x2F, _) = pure $ MockSend [BI.RSuccess HM.empty]
+        handler (0x2F, _) = pure $ MockSend [BI.RSuccess discardStats]
         handler (0x12, _) = readIORef commitModeRef >>= \case
           "rfai" -> pure $ MockSend [BI.RFailure (BI.Failure "Neo.ClientError.Schema.ConstraintValidationFailed" "dup")]
           "igno" -> pure $ MockSend [BI.RIgnored]
@@ -449,13 +454,15 @@ routingAndSessionWireTests = describe "Routing rpRoutingDb, invalidation & Sessi
         readIORef beginRef >>= (`shouldBe` 0)
         poolCounters pool >>= (\c -> pcActive c `shouldBe` 0)
 
-        -- 1. RollbackTx -> TxRolledBack, does NOT update bookmarks or send telemetry, reuses healthy connection
+        -- 1. 1-shot stale BEGIN drop recovers, then RollbackTx -> TxRolledBack with DISCARD QueryStats, no bookmark/telemetry
         outRb <- withSessionStreamOutcome defaultStreamOptions sess defaultTxConfig "RETURN 17 AS n" mempty $ \rs -> do
           xs <- Stream.fold Fold.toList (Stream.take 1 (decodeStream (field "n" int64) (rsFields rs) (rsRecords rs)))
           pure (xs, RollbackTx)
         case outRb of
-          TxRolledBack ([17], _) -> pure ()
-          other -> expectationFailure ("Expected TxRolledBack [17], got: " <> show other)
+          TxRolledBack ([17], meta) ->
+            (nodesCreated <$> parsedStats meta) `shouldBe` Just 3
+          other -> expectationFailure ("Expected TxRolledBack [17] with stats, got: " <> show other)
+        readIORef beginRef >>= (`shouldBe` 2)
         readIORef rollbackRef >>= (`shouldBe` 1)
         getLastBookmarks sess >>= (`shouldBe` [])
         readIORef telCountRef >>= (`shouldBe` 0)

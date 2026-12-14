@@ -7,9 +7,9 @@ module Database.Bolty.Streamly.Internal.Session
   , withSessionStreamOutcomeFetch
   ) where
 
-import           Control.Exception                       (SomeAsyncException, SomeException, catch,
-                                                          finally, fromException, mask, mask_,
-                                                          onException, throwIO, try)
+import           Control.Exception                       (SomeException, catch, finally,
+                                                          fromException, mask, mask_, onException,
+                                                          throwIO)
 import           Control.Monad                           (unless, void)
 import           Control.Monad.Catch                     (MonadMask)
 import qualified Control.Monad.Catch                     as MC
@@ -105,6 +105,27 @@ withRoutingStreamFetch mFetchSize rp mode =
     (Just (invalidateRoutingTable rp))
     mFetchSize
 
+runSessionStream
+  :: (HasCallStack, MonadIO m, MonadMask m)
+  => Maybe Int64
+  -> Session
+  -> Text
+  -> HM.HashMap Text PS.Ps
+  -> (ResultStream m -> m a)
+  -> CheckedOutConnection
+  -> m (a, QueryMeta)
+runSessionStream mFetchSize sess cypher params action coc =
+  withQueryStreamWithLift
+    liftIO
+    mFetchSize
+    (cocConnection coc)
+    WriteAccess
+    Nothing
+    (sessionRoutingInvalidator (sPool sess))
+    cypher
+    params
+    action
+
 withSessionStreamConfigFetch
   :: (HasCallStack, MonadIO m, MonadMask m)
   => Maybe Int64
@@ -125,17 +146,7 @@ withSessionStreamConfigFetch mFetchSize sess txCfg cypher params action = do
         liftIO $ rollbackOnAbortAndRelease coc
       MC.ExitCaseAbort ->
         liftIO $ rollbackOnAbortAndRelease coc)
-    (\coc ->
-       withQueryStreamWithLift
-         liftIO
-         mFetchSize
-         (cocConnection coc)
-         WriteAccess
-         Nothing
-         (sessionRoutingInvalidator (sPool sess))
-         cypher
-         params
-         action)
+    (runSessionStream mFetchSize sess cypher params action)
 
 withSessionStreamOutcomeFetch
   :: (HasCallStack, MonadIO m, MonadMask m)
@@ -159,17 +170,7 @@ withSessionStreamOutcomeFetch mFetchSize sess txCfg cypher params action = do
         liftIO (rollbackOnAbortAndRelease coc) >> pure Nothing
       MC.ExitCaseAbort ->
         liftIO (rollbackOnAbortAndRelease coc) >> pure Nothing)
-    (\coc ->
-       withQueryStreamWithLift
-         liftIO
-         mFetchSize
-         (cocConnection coc)
-         WriteAccess
-         Nothing
-         (sessionRoutingInvalidator (sPool sess))
-         cypher
-         params
-         action)
+    (runSessionStream mFetchSize sess cypher params action)
   case mOutcome of
     Just outcome -> pure outcome
     Nothing      -> MC.throwM $ WrongMessageFormat "withSessionStreamOutcome: missing transaction outcome"
@@ -247,6 +248,9 @@ acquireBeginWithRetry acquireCoc mkBegin onConnExhausted onRoutingErr = mask $ \
                 throwIO err
   in go True
 
+invalidateAndWrap :: RoutingPool -> SomeException -> IO a
+invalidateAndWrap rp err = invalidateRoutingTable rp >> throwIO (PreBeginUnavailable err)
+
 -- | Acquire a session connection and run @BEGIN@ with pre-@BEGIN@ stale-socket
 -- recovery (1 immediate stale-socket retry per attempt) and @sRetry@ backoff
 -- on transient\/routing errors (matching @bolty@'s @withSessionTxConfig@).
@@ -264,7 +268,7 @@ acquireSessionTx sess txCfg = do
         acquireBeginWithRetry
           (acquireRoutedCoc rp mode)
           mkBegin
-          (\err -> invalidateRoutingTable rp >> throwIO (PreBeginUnavailable err))
+          (invalidateAndWrap rp)
           throwIO
 
 -- | Single-attempt pre-@BEGIN@ acquisition for 'withSessionStreamOutcomeFetch'
@@ -285,8 +289,8 @@ acquireSessionTxOnce sess txCfg = do
             acquireBeginWithRetry
               (acquireRoutedCoc rp mode)
               mkBegin
-              (\err -> invalidateRoutingTable rp >> throwIO (PreBeginUnavailable err))
-              (\err -> invalidateRoutingTable rp >> throwIO (PreBeginUnavailable err))
+              (invalidateAndWrap rp)
+              (invalidateAndWrap rp)
       in runOnce `catch` \(PreBeginUnavailable _) ->
            runOnce `catch` \(PreBeginUnavailable orig) -> throwIO orig
 
@@ -299,25 +303,20 @@ sendSessionTelemetryOnce sentRef conn = do
 commitAndRelease :: BookmarkManager -> IORef Bool -> Maybe (IO ()) -> CheckedOutConnection -> IO ()
 commitAndRelease bookmarks telemetrySent mOnRouteErr coc = mask_ $ do
   let conn = cocConnection coc
-  result <- try @SomeException $ do
-    mbBookmark <- BI.commitTx conn
-    forM_ mbBookmark (updateBookmark bookmarks)
-    sendSessionTelemetryOnce telemetrySent conn
+  result <- BI.trySync (do
+              mbBookmark <- BI.commitTx conn
+              forM_ mbBookmark (updateBookmark bookmarks)
+              sendSessionTelemetryOnce telemetrySent conn)
+              `onException` releaseConnection coc
   case result of
     Right () -> releaseConnection coc
-    Left err
-      | Just (_ :: SomeAsyncException) <- fromException err -> do
-          -- On async kill, skip blocking RESET/ROLLBACK round-trips;
-          -- releaseConnection immediately destroys non-Ready connections.
-          releaseConnection coc
-          throwIO err
-      | otherwise -> do
-          (maybeInvalidateOnErr mOnRouteErr err >> BI.tryRollback conn)
-            `finally` releaseConnection coc
-          throwIO err
+    Left err -> do
+      (maybeInvalidateOnErr mOnRouteErr err >> BI.tryRollback conn)
+        `finally` releaseConnection coc
+      throwIO err
 
 finishSessionOutcome
-  :: BookmarkManager
+  :: forall a. BookmarkManager
   -> IORef Bool
   -> Maybe (IO ())
   -> CheckedOutConnection
@@ -329,6 +328,10 @@ finishSessionOutcome _ _ _ coc val RollbackTx = mask_ $ do
   pure (TxRolledBack val)
 finishSessionOutcome bookmarks telemetrySent mOnRouteErr coc val CommitTx = mask_ $ do
   let conn = cocConnection coc
+      rethrowAfterInvalidate :: SomeException -> IO (TxOutcome a)
+      rethrowAfterInvalidate err = do
+        maybeInvalidateOnErr mOnRouteErr err `finally` releaseConnection coc
+        throwIO err
   commitRes <- BI.trySync (BI.commitTx conn) `onException` releaseConnection coc
   case commitRes of
     Right mBm -> do
@@ -336,12 +339,8 @@ finishSessionOutcome bookmarks telemetrySent mOnRouteErr coc val CommitTx = mask
         `finally` releaseConnection coc
       pure (TxCommitted val mBm)
     Left err -> case fromException @Error err of
-      Just (ResponseErrorFailure _ _) -> do
-        maybeInvalidateOnErr mOnRouteErr err `finally` releaseConnection coc
-        throwIO err
-      Just ResponseErrorIgnored -> do
-        maybeInvalidateOnErr mOnRouteErr err `finally` releaseConnection coc
-        throwIO err
+      Just (ResponseErrorFailure _ _) -> rethrowAfterInvalidate err
+      Just ResponseErrorIgnored       -> rethrowAfterInvalidate err
       Just (InvalidState _ _) -> do
         (maybeInvalidateOnErr mOnRouteErr err >> BI.tryRollback conn)
           `finally` releaseConnection coc

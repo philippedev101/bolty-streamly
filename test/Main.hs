@@ -5,6 +5,7 @@ import           Test.Sandwich                  hiding (Failure, (:>))
 import           Control.Exception              (IOException, SomeException, bracket, try)
 import           Control.Monad.Except           (runExceptT, throwError)
 import           Control.Monad.IO.Class         (liftIO)
+import           Data.Functor.Identity          (Identity(runIdentity))
 import qualified Data.HashMap.Strict            as HM
 import           Data.Int                       (Int64)
 import           Data.IORef                     (atomicModifyIORef', newIORef, readIORef, writeIORef)
@@ -91,6 +92,14 @@ pureDecodeTests = describe "Compiled stream decoders" $ do
               other -> expectationFailure (show other)
             v2 `shouldBe` V.singleton (Right 20)
           other -> expectationFailure (show other)
+
+    -- Works in a pure non-IO, non-MonadThrow monad (Identity)
+    case decodeStreamEither (field "n" int64) cols (Stream.fromList [V.singleton (BoltInteger 7)] :: Stream Identity (V.Vector Bolt)) of
+      Right s -> runIdentity (Stream.fold Fold.toList s) `shouldBe` [Right 7]
+      Left e  -> expectationFailure ("Unexpected Identity decodeStreamEither error: " <> show e)
+    case decodeChunkStreamEither (field "n" int64) cols (Stream.fromList [V.singleton (V.singleton (BoltInteger 8))] :: Stream Identity (V.Vector (V.Vector Bolt))) of
+      Right s -> runIdentity (Stream.fold Fold.toList s) `shouldBe` [V.singleton (Right 8)]
+      Left e  -> expectationFailure ("Unexpected Identity decodeChunkStreamEither error: " <> show e)
 
   it "decodeStream and decodeChunkStream fail fast on 0-row schema errors and throw TypeMismatch on malformed rows" $ liftIO $ do
     let cols = V.fromList ["n"]
@@ -187,9 +196,17 @@ cursorAndBracketWireTests = describe "Cursor engine, DISCARD, queryErrorLogger, 
             other -> expectationFailure ("Expected MissingField on 0-row withQueryStream, got: " <> show other)
         BI.getState conn >>= (`shouldBe` Ready)
 
-        -- 3. Unconsumed stream normal exit sends DISCARD and leaves conn Ready
+        -- 3. Unconsumed stream normal exit sends DISCARD and leaves conn Ready; escaped/re-folded stream yields empty without extra PULLs
         writeIORef modeRef "multi"
         writeIORef discardsRef 0
+        (escapedRs, _) <- withQueryStream defaultStreamOptions conn "RETURN 1" mempty $ \rs -> do
+          firstPass <- Stream.fold Fold.toList (rsRecords rs)
+          length firstPass `shouldBe` 2
+          secondPass <- Stream.fold Fold.toList (rsRecords rs)
+          length secondPass `shouldBe` 0
+          pure rs
+        afterExit <- Stream.fold Fold.toList (rsRecords escapedRs)
+        length afterExit `shouldBe` 0
         ((), _) <- withQueryStream defaultStreamOptions conn "RETURN 1" mempty (\_ -> pure ())
         readIORef discardsRef >>= (`shouldBe` 1)
         BI.getState conn >>= (`shouldBe` Ready)
@@ -541,12 +558,15 @@ writeBatchesTests = describe "writeBatches, writeBatchesP, writeBoltBatches & wr
     withMockBoltServerCustom handler $ \port -> do
       vc <- mkLoopbackConfig port 2000 Nothing (Just (\qel -> atomicModifyIORef' eLogsRef (\xs -> (xs <> [qel], ())))) Nothing
       bracket (connect vc) close $ \conn -> do
-        -- batchSize <= 0 throws WrongMessageFormat and fires queryErrorLogger
+        -- batchSize <= 0 throws WrongMessageFormat and fires queryErrorLogger (both writeBatches and pure writeBoltBatches)
         writeIORef eLogsRef []
         try @Error (writeBatches 0 conn "UNWIND $batch AS x RETURN x" "batch" Stream.nil) >>= \case
           Left (WrongMessageFormat _) -> pure ()
           other -> expectationFailure (show other)
-        readIORef eLogsRef >>= (\es -> map qelCypher es `shouldBe` ["UNWIND $batch AS x RETURN x"])
+        try @Error (runEff . runBolty conn $ writeBoltBatches 0 "UNWIND $batch AS x RETURN x" "batch" Stream.nil) >>= \case
+          Left (WrongMessageFormat _) -> pure ()
+          other -> expectationFailure (show other)
+        readIORef eLogsRef >>= (\es -> map qelCypher es `shouldBe` ["UNWIND $batch AS x RETURN x", "UNWIND $batch AS x RETURN x"])
 
         -- Empty stream executes 0 batches
         n0 <- writeBatches 3 conn "UNWIND $batch AS x CREATE (:N {v: x})" "batch" Stream.nil
