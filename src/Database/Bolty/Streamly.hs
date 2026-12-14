@@ -1,40 +1,32 @@
--- | Streamly streaming interface for bolty Neo4j queries.
+-- | Streamly streaming interface for the @bolty@ Neo4j driver.
 --
 -- Instead of buffering an entire result set into a @Vector@, this module
--- streams records batch-by-batch over Bolt @PULL@ as a @'Stream' m 'Record'@
--- (or @'Stream' m (V.Vector 'Record')@), allowing constant-memory consumption
--- of large result sets.
+-- streams records batch-by-batch over Bolt @PULL@ as a
+-- @'Stream' m t'Database.Bolty.Record'@ (or
+-- @'Stream' m (V.Vector t'Database.Bolty.Record')@), allowing constant-memory
+-- consumption of large result sets.
 --
--- Each Bolt @PULL@ batch is drained off the wire before yielding its records,
--- which gives two key properties:
+-- Every streaming entry point is bracketed around the underlying Bolt cursor
+-- (and pooled connection \/ session transaction), giving three guarantees:
 --
--- * Inside an explicit transaction (Bolt 4+), secondary queries may be run on
---   the same 'Connection' between chunks or between records (each open cursor
---   is tracked by its Bolt @qid@).
--- * When a consumer stops early (e.g. via @Stream.take@), remaining rows are
---   cleanly discarded with Bolt @DISCARD@ so the connection stays healthy and
---   reusable in the pool rather than closing the TCP socket.
---
--- === Choosing an entry point
---
--- * __Prefer the bracketed @with*Stream@ functions__ ('withQueryStream',
---   'withBoltStream', 'withPoolStream', 'withRoutingStream', 'withSessionStream')
---   for production code: they expose column headers ('rsFields'), chunk\/row
---   streams, and final 'QueryMeta', accept per-query t'StreamOptions', and
---   deterministically send @DISCARD@ (and commit\/roll back sessions) on normal
---   return, early @Stream.take@, runtime exceptions, and @ExceptT@\/@MaybeT@
---   aborts.
--- * __Use the unbracketed @poolStream*@ \/ @routingStream*@ \/ @session*Stream*@
---   functions__ when you need a first-class @Stream m a@ value consumed to EOF.
---   They are backed by @Stream.bracketIO@, so early stop or @ExceptT@\/@MaybeT@
---   aborts defer cleanup to garbage collection (and unbracketed
---   'sessionWriteStream' rolls back instead of committing on early stop).
--- * __Use bare @queryStream*@__ only when you own the 'Connection' and consume
---   every row to EOF; early stop leaves auto-commit connections in @Streaming@.
+-- * __Deterministic cleanup:__ stopping early (e.g. via @Stream.take@ or
+--   @Fold.one@), runtime exceptions, and monadic aborts (@ExceptT@\/@MaybeT@,
+--   @Effectful.Error.Static@) deterministically send Bolt @DISCARD {n = -1}@
+--   and return pooled connections immediately rather than deferring cleanup to
+--   garbage collection.
+-- * __Bolt 4+ @qid@ interleaving:__ each Bolt @PULL@ batch is drained off the
+--   wire before yielding records, so inside an explicit transaction secondary
+--   queries may run on the same t'Connection' (or @t'Bolty' :> es@ stack)
+--   between chunks or between records.
+-- * __Compiled O(1) decoding & full observability:__ 'decodeStream',
+--   'decodeStreamEither', 'decodeChunkStream', and 'decodeChunkStreamEither'
+--   compile t'Database.Bolty.RowDecoder' column indices once per query (failing
+--   fast on missing columns even on zero-row results), and all streaming
+--   queries fire @queryLogger@, @queryErrorLogger@, and @notificationHandler@.
 --
 -- === Examples
 --
--- Pooled streaming with strict decoding:
+-- Pooled streaming with strict compiled decoding:
 --
 -- @
 -- {-# LANGUAGE OverloadedStrings #-}
@@ -61,7 +53,7 @@
 --         print (length names)
 -- @
 --
--- Pure @effectful@ streaming without @IOE :> es@:
+-- Pure @effectful@ streaming and batched writes without @IOE :> es@:
 --
 -- @
 -- streamIds :: Bolt.Bolty :> es => Eff es ([Int64], Bolt.QueryMeta)
@@ -82,55 +74,27 @@ module Database.Bolty.Streamly
   , withPoolStream
   , withRoutingStream
   , withSessionStream
-    -- * Composable stream decoders
-  , decodeStreamEither
+  , withSessionStreamConfig
+  , withSessionStreamOutcome
+    -- * Composable compiled stream decoders
   , decodeStream
-  , decodeChunkStreamEither
+  , decodeStreamEither
   , decodeChunkStream
-    -- * Streaming queries (bare connection)
-  , queryStream
-  , queryStreamP
-  , queryStreamAs
-  , queryStreamPAs
-  , queryStreamPAsEither
-    -- * Low-level streaming
-  , pullStream
-    -- * Pool-based streaming (bracketIO)
-  , poolStream
-  , poolStreamP
-  , poolStreamAs
-  , poolStreamPAs
-  , poolStreamPAsEither
-  , poolChunkStreamP
-    -- * Routing pool streaming (bracketIO)
-  , routingStream
-  , routingStreamP
-  , routingStreamAs
-  , routingStreamPAs
-  , routingStreamPAsEither
-    -- * Session streaming (bracketIO)
-  , sessionReadStream
-  , sessionReadStreamP
-  , sessionWriteStream
-  , sessionWriteStreamP
-  , sessionReadStreamAs
-  , sessionReadStreamPAs
-  , sessionReadStreamPAsEither
-  , sessionWriteStreamAs
-  , sessionWriteStreamPAs
-  , sessionWriteStreamPAsEither
-    -- * Batched streaming writes
+  , decodeChunkStreamEither
+    -- * Batched streaming writes (UNWIND)
   , writeBatches
   , writeBatchesP
+  , writeBoltBatches
+  , writeBoltBatchesP
     -- * Re-exports
   , Stream
   ) where
 
-import           Control.Exception                        (onException, throwIO)
+import           Control.Exception                        (throwIO, toException)
 import           Control.Monad                            (void, when)
-import           Control.Monad.Catch                      (MonadCatch, MonadMask, MonadThrow)
+import           Control.Monad.Catch                      (MonadMask)
 import           Control.Monad.IO.Class                   (MonadIO, liftIO)
-import qualified Data.HashMap.Lazy                        as H
+import qualified Data.HashMap.Strict                      as HM
 import           Data.Int                                 (Int64)
 import           Data.Kind                                (Type)
 import qualified Data.PackStream.Ps                       as PS
@@ -143,18 +107,16 @@ import qualified Streamly.Data.Fold                       as Fold
 import           Streamly.Data.Stream                     (Stream)
 import qualified Streamly.Data.Stream                     as Stream
 
-import           Database.Bolty                           (Bolty, askConnection)
+import           Database.Bolty                           (Bolty, Connection, askConnection)
 import           Database.Bolty.AccessMode                (AccessMode(..))
-import           Database.Bolty.Connection                (queryPIO')
-import           Database.Bolty.Connection.Type           (Connection, Error(..))
-import           Database.Bolty.Decode                    (DecodeError, RowDecoder)
-import           Database.Bolty.Message.Response          (QueryMeta)
+import qualified Database.Bolty.Internal                  as BI
 import           Database.Bolty.Pool                      (BoltPool)
-import           Database.Bolty.Record                    (Record)
 import           Database.Bolty.Routing                   (RoutingPool)
 import           Database.Bolty.Session                   (Session)
 import           Database.Bolty.Streamly.Internal.Cursor
 import           Database.Bolty.Streamly.Internal.Session
+import           Database.Bolty.Types                     (Error(..), QueryMeta, TxConfig(..),
+                                                           TxDecision, TxOutcome, defaultTxConfig)
 
 
 -- ---------------------------------------------------------------------------
@@ -162,21 +124,21 @@ import           Database.Bolty.Streamly.Internal.Session
 -- ---------------------------------------------------------------------------
 
 -- | Per-query configuration for bracketed streaming queries ('withQueryStream',
--- 'withBoltStream', 'withPoolStream', 'withRoutingStream', 'withSessionStream')
--- and 'poolChunkStreamP'. Other unbracketed stream functions always use
--- @conn.fetchSize@.
+-- 'withBoltStream', 'withPoolStream', 'withRoutingStream', 'withSessionStream',
+-- 'withSessionStreamConfig', 'withSessionStreamOutcome').
 type StreamOptions :: Type
 data StreamOptions = StreamOptions
   { soFetchSize :: !(Maybe Int64)
-  -- ^ Override the connection's default 'Database.Bolty.Connection.Type.fetchSize'
-  -- for Bolt @PULL@ batches. Must be @> 0@ or @-1@ (pull all rows in one batch);
-  -- passing @0@ or @< -1@ throws 'WrongMessageFormat' (and fires
-  -- @queryErrorLogger@). 'Nothing' uses @conn.fetchSize@.
+  -- ^ Override the connection's default @fetchSize@ for Bolt @PULL@ batches.
+  -- Must be @> 0@ or @-1@ (pull all rows in one batch); passing @0@ or @< -1@
+  -- throws 'WrongMessageFormat' (immediately before checkout on pool, routing,
+  -- and session streams; and firing @queryErrorLogger@ on 'withQueryStream'
+  -- and 'withBoltStream'). 'Nothing' uses the connection's configured
+  -- @fetchSize@.
   }
   deriving stock (Eq, Show)
 
--- | Default t'StreamOptions' using the connection's configured
--- 'Database.Bolty.Connection.Type.fetchSize'.
+-- | Default t'StreamOptions' using the connection's configured @fetchSize@.
 defaultStreamOptions :: StreamOptions
 defaultStreamOptions = StreamOptions { soFetchSize = Nothing }
 
@@ -185,10 +147,10 @@ defaultStreamOptions = StreamOptions { soFetchSize = Nothing }
 -- Bracketed streaming (deterministic DISCARD + QueryMeta)
 -- ---------------------------------------------------------------------------
 
--- | Execute a streaming query on an open 'Connection' (must be in @Ready@ or
+-- | Execute a streaming query on an open t'Connection' (must be in @Ready@ or
 -- @TXready@ state; auto-commit @RUN@ uses 'WriteAccess'), exposing column
 -- headers and single-pass chunk\/row streams to the callback and returning the
--- callback result alongside the final 'QueryMeta'.
+-- callback result alongside the final t'QueryMeta'.
 --
 -- * Fires @queryLogger@, @notificationHandler@, and @queryErrorLogger@ on
 --   completion, @DISCARD@, or failure (suppressing secondary error logs during
@@ -207,7 +169,7 @@ withQueryStream
   => StreamOptions
   -> Connection
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
 withQueryStream opts conn =
@@ -221,13 +183,13 @@ withQueryStream opts conn =
 -- explicit transaction (e.g. 'Database.Bolty.withBoltTransaction' on Bolt 4+),
 -- secondary queries may be executed inside the callback between chunks or
 -- records. Combine with 'decodeStream' \/ 'decodeChunkStream' (which require
--- only @MonadThrow@) to decode rows without adding @IOE@ to your business
--- logic stack.
+-- only @MonadThrow@) or 'decodeStreamEither' \/ 'decodeChunkStreamEither' to
+-- decode rows without adding @IOE@ to your business logic stack.
 withBoltStream
   :: (HasCallStack, Bolty :> es)
   => StreamOptions
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream (Eff es) -> Eff es a)
   -> Eff es (a, QueryMeta)
 withBoltStream opts cypher params action = do
@@ -244,12 +206,12 @@ withPoolStream
   => StreamOptions
   -> BoltPool
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
 withPoolStream opts = withPoolStreamFetch (soFetchSize opts)
 
--- | Like 'withQueryStream', using a 'RoutingPool' with the given 'AccessMode'
+-- | Like 'withQueryStream', using a t'RoutingPool' with the given 'AccessMode'
 -- for an auto-commit query. Forwards the routing pool's target database
 -- ('Database.Bolty.Routing.rpRoutingDb') on auto-commit @RUN@ and invalidates
 -- the cached routing table if a routing error occurs during @RUN@, @PULL@, or
@@ -263,15 +225,16 @@ withRoutingStream
   -> RoutingPool
   -> AccessMode
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
 withRoutingStream opts = withRoutingStreamFetch (soFetchSize opts)
 
 -- | Like 'withQueryStream', running a single streaming statement inside a
--- managed 'Session' transaction with @SessionConfig.database@ forwarding,
--- bookmark propagation, pre-@BEGIN@ stale-socket recovery and @RetryConfig@
--- backoff, and routing-table invalidation on routing errors.
+-- managed t'Session' transaction with the given 'AccessMode',
+-- @SessionConfig.database@ forwarding, bookmark propagation, pre-@BEGIN@
+-- stale-socket recovery and @RetryConfig@ backoff, and routing-table
+-- invalidation on routing errors.
 --
 -- Commits if the callback returns normally (even after early stream stop via
 -- @DISCARD@) and rolls back cleanly via @tryRollback@ on exceptions or monadic
@@ -288,300 +251,107 @@ withSessionStream
   -> Session
   -> AccessMode
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
-withSessionStream opts = withSessionStreamFetch (soFetchSize opts)
+withSessionStream opts sess mode =
+  withSessionStreamConfig opts sess defaultTxConfig { txMode = mode }
 
-
--- ---------------------------------------------------------------------------
--- Internal ResultStream decode projections
--- ---------------------------------------------------------------------------
-
-decodeResultStream :: MonadThrow m => RowDecoder a -> ResultStream m -> Stream m a
-decodeResultStream decoder rs = decodeStream decoder (rsFields rs) (rsRecords rs)
-
-decodeResultStreamEither :: Monad m => RowDecoder a -> ResultStream m -> Stream m (Either DecodeError a)
-decodeResultStreamEither decoder rs = decodeStreamEither decoder (rsFields rs) (rsRecords rs)
-
-
--- ---------------------------------------------------------------------------
--- Bare connection streaming
--- ---------------------------------------------------------------------------
-
--- | Run a Cypher query on a caller-owned 'Connection' and return results as a
--- stream of records.
+-- | Like 'withSessionStream', accepting a full t'TxConfig' (access mode,
+-- transaction timeout, transaction metadata, extra bookmarks, database, and
+-- impersonated user), matching 'Database.Bolty.withSessionTxConfig'.
 --
--- Bolt @RUN@ executes eagerly in 'IO' (connection must be in @Ready@ or
--- @TXready@ state), while @PULL@ batches are fetched lazily as the returned
--- stream is consumed. Column headers are not exposed (use 'withQueryStream' if
--- you need 'rsFields').
+-- Inherits the session's database when @txDatabase@ is 'Nothing' (rejecting
+-- mismatched explicit databases with 'WrongMessageFormat'), merges session
+-- bookmarks with @txBookmarks@, updates the session bookmark on commit, and
+-- sends @ManagedTransactions@ telemetry once.
+withSessionStreamConfig
+  :: (HasCallStack, MonadIO m, MonadMask m)
+  => StreamOptions
+  -> Session
+  -> TxConfig
+  -> Text
+  -> HM.HashMap Text PS.Ps
+  -> (ResultStream m -> m a)
+  -> m (a, QueryMeta)
+withSessionStreamConfig opts = withSessionStreamConfigFetch (soFetchSize opts)
+
+-- | Single-attempt (non-retrying) explicit-decision streaming transaction on a
+-- t'Session' with full t'TxConfig' options, matching
+-- 'Database.Bolty.withSessionTxOutcome'.
 --
--- Note: because the caller retains ownership of @conn@, bare 'queryStream'
--- does not attach a GC finalizer that writes to @conn@ asynchronously.
--- Stopping early (e.g. via @Stream.take@) or aborting in @ExceptT@\/@MaybeT@
--- does __not__ send @DISCARD@, leaving an auto-commit connection stuck in
--- @Streaming@ (or leaving an open @qid@ inside an explicit transaction). Use
--- 'withQueryStream' or 'withBoltStream' whenever you may stop early and reuse
--- @conn@.
-queryStream :: (HasCallStack, MonadIO m) => Connection -> Text -> IO (Stream m Record)
-queryStream conn cypher = queryStreamP conn cypher H.empty
-
--- | Like 'queryStream', with query parameters. Same @Ready@\/@TXready@ state
--- requirements, eager @RUN@ behaviour, and early-stop caveat apply.
-queryStreamP :: (HasCallStack, MonadIO m) => Connection -> Text -> H.HashMap Text PS.Ps -> IO (Stream m Record)
-queryStreamP conn cypher params = do
-  cur <- openCursor Nothing conn cypher params
-  pure $ rsRecords (cursorResultStream cur)
-
--- | Like 'queryStream', decoding each record using a 'RowDecoder'.
--- Throws 'DecodeError' on decode failure (synchronously discarding remaining
--- server-side rows on 'DecodeError' so the connection stays healthy). Normal
--- early stop (e.g. @Stream.take@) or @ExceptT@ aborts still do __not__ send
--- @DISCARD@; use 'withQueryStream' for deterministic cleanup on early exit.
-queryStreamAs :: (HasCallStack, MonadIO m) => RowDecoder a -> Connection -> Text -> IO (Stream m a)
-queryStreamAs decoder conn cypher = queryStreamPAs decoder conn cypher H.empty
-
--- | Like 'queryStreamAs', with query parameters.
-queryStreamPAs
-  :: forall m a. (HasCallStack, MonadIO m)
-  => RowDecoder a -> Connection -> Text -> H.HashMap Text PS.Ps -> IO (Stream m a)
-queryStreamPAs decoder conn cypher params = do
-  cur <- openCursor Nothing conn cypher params
-  let rs :: ResultStream m
-      rs = cursorResultStream cur
-  pure $ Stream.mapM (\rec -> liftIO $ decodeOrThrowM decoder (rsFields rs) rec `onException` void (closeCursor cur)) (rsRecords rs)
-
--- | Like 'queryStreamP', decoding each record into @'Either' 'DecodeError' a@
--- so callers can handle malformed rows without aborting the stream. Does not
--- attach automatic @DISCARD@ cleanup on early stop; use 'withQueryStream' with
--- 'decodeStreamEither' if you may stop consuming early.
-queryStreamPAsEither
-  :: forall m a. (HasCallStack, MonadIO m)
-  => RowDecoder a -> Connection -> Text -> H.HashMap Text PS.Ps -> IO (Stream m (Either DecodeError a))
-queryStreamPAsEither decoder conn cypher params = do
-  cur <- openCursor Nothing conn cypher params
-  let rs :: ResultStream m
-      rs = cursorResultStream cur
-  pure $ decodeResultStreamEither decoder rs
-
-
--- ---------------------------------------------------------------------------
--- Pool-based streaming (bracketIO + DISCARD)
--- ---------------------------------------------------------------------------
-
--- | Run a lazy auto-commit streaming query using a pooled connection. The
--- connection is checked out and @RUN@ is sent when the stream is folded (so
--- folding the same stream twice runs the query twice), and returned after
--- completion or exception.
+-- Lets the callback inspect streamed rows and return 'Database.Bolty.CommitTx'
+-- or 'Database.Bolty.RollbackTx':
 --
--- Note: on early stop (e.g. @Stream.take@, @Fold.one@) or monadic aborts
--- (@ExceptT@\/@MaybeT@), @Stream.bracketIO@ defers @DISCARD@ and connection
--- release to garbage collection; prefer 'withPoolStream' when you need
--- immediate, deterministic cleanup.
-poolStream :: (HasCallStack, MonadIO m, MonadCatch m) => BoltPool -> Text -> Stream m Record
-poolStream pool cypher = poolStreamP pool cypher H.empty
-
--- | Like 'poolStream' but with query parameters.
-poolStreamP :: (HasCallStack, MonadIO m, MonadCatch m) => BoltPool -> Text -> H.HashMap Text PS.Ps -> Stream m Record
-poolStreamP pool cypher params =
-  withPoolBracketStream Nothing pool cypher params rsRecords
-
--- | Like 'poolStream', decoding each record using a 'RowDecoder' and throwing
--- 'DecodeError' on the first malformed row.
-poolStreamAs :: (HasCallStack, MonadIO m, MonadCatch m) => RowDecoder a -> BoltPool -> Text -> Stream m a
-poolStreamAs decoder pool cypher = poolStreamPAs decoder pool cypher H.empty
-
--- | Like 'poolStreamP', decoding each record using a 'RowDecoder' and throwing
--- 'DecodeError' on the first malformed row.
-poolStreamPAs
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RowDecoder a -> BoltPool -> Text -> H.HashMap Text PS.Ps -> Stream m a
-poolStreamPAs decoder pool cypher params =
-  withPoolBracketStream Nothing pool cypher params (decodeResultStream decoder)
-
--- | Like 'poolStreamPAs', yielding @'Either' 'DecodeError' a@ per record so
--- callers can handle malformed rows without aborting the stream.
-poolStreamPAsEither
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RowDecoder a -> BoltPool -> Text -> H.HashMap Text PS.Ps -> Stream m (Either DecodeError a)
-poolStreamPAsEither decoder pool cypher params =
-  withPoolBracketStream Nothing pool cypher params (decodeResultStreamEither decoder)
-
--- | Like 'poolStreamP', yielding each Bolt @PULL@ batch as a non-empty
--- @V.Vector Record@ with configurable t'StreamOptions'. Same @Stream.bracketIO@
--- GC-deferral caveat on early stop or @ExceptT@\/@MaybeT@ aborts applies;
--- prefer 'withPoolStream' with 'rsChunks' for deterministic cleanup.
-poolChunkStreamP
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => StreamOptions -> BoltPool -> Text -> H.HashMap Text PS.Ps -> Stream m (V.Vector Record)
-poolChunkStreamP opts pool cypher params =
-  withPoolBracketStream (soFetchSize opts) pool cypher params rsChunks
-
-
--- ---------------------------------------------------------------------------
--- Routing pool streaming (bracketIO + DISCARD)
--- ---------------------------------------------------------------------------
-
--- | Run a lazy auto-commit streaming query using a 'RoutingPool'. Selects a
--- server based on the 'AccessMode' (read replica or leader), forwards the
--- routing pool's target database ('Database.Bolty.Routing.rpRoutingDb'), and
--- invalidates the cached routing table on routing errors (for subsequent calls;
--- the failed query itself is not automatically retried).
---
--- Note: folding the same stream twice runs the query twice. On early stop
--- (e.g. @Stream.take@, @Fold.one@) or @ExceptT@\/@MaybeT@ aborts,
--- @Stream.bracketIO@ defers @DISCARD@ and connection release to garbage
--- collection; prefer 'withRoutingStream' for immediate, deterministic cleanup.
-routingStream :: (HasCallStack, MonadIO m, MonadCatch m) => RoutingPool -> AccessMode -> Text -> Stream m Record
-routingStream rp mode cypher = routingStreamP rp mode cypher H.empty
-
--- | Like 'routingStream' but with query parameters.
-routingStreamP
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RoutingPool -> AccessMode -> Text -> H.HashMap Text PS.Ps -> Stream m Record
-routingStreamP rp mode cypher params =
-  withRoutingBracketStream Nothing rp mode cypher params rsRecords
-
--- | Like 'routingStream', decoding each record using a 'RowDecoder' and
--- throwing 'DecodeError' on the first malformed row.
-routingStreamAs :: (HasCallStack, MonadIO m, MonadCatch m) => RowDecoder a -> RoutingPool -> AccessMode -> Text -> Stream m a
-routingStreamAs decoder rp mode cypher = routingStreamPAs decoder rp mode cypher H.empty
-
--- | Like 'routingStreamP', decoding each record using a 'RowDecoder' and
--- throwing 'DecodeError' on the first malformed row.
-routingStreamPAs
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RowDecoder a -> RoutingPool -> AccessMode -> Text -> H.HashMap Text PS.Ps -> Stream m a
-routingStreamPAs decoder rp mode cypher params =
-  withRoutingBracketStream Nothing rp mode cypher params (decodeResultStream decoder)
-
--- | Like 'routingStreamPAs', yielding @'Either' 'DecodeError' a@ per record so
--- callers can handle malformed rows without aborting the stream.
-routingStreamPAsEither
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RowDecoder a -> RoutingPool -> AccessMode -> Text -> H.HashMap Text PS.Ps -> Stream m (Either DecodeError a)
-routingStreamPAsEither decoder rp mode cypher params =
-  withRoutingBracketStream Nothing rp mode cypher params (decodeResultStreamEither decoder)
-
-
--- ---------------------------------------------------------------------------
--- Session streaming (bracketIO with BEGIN/COMMIT + DISCARD/ROLLBACK)
--- ---------------------------------------------------------------------------
-
-sessionStreamP
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => AccessMode -> Session -> Text -> H.HashMap Text PS.Ps -> Stream m Record
-sessionStreamP mode session cypher params =
-  withSessionBracketStream session mode cypher params rsRecords
-
-sessionStreamPAs
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => AccessMode -> RowDecoder a -> Session -> Text -> H.HashMap Text PS.Ps -> Stream m a
-sessionStreamPAs mode decoder session cypher params =
-  withSessionBracketStream session mode cypher params (decodeResultStream decoder)
-
-sessionStreamPAsEither
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => AccessMode -> RowDecoder a -> Session -> Text -> H.HashMap Text PS.Ps -> Stream m (Either DecodeError a)
-sessionStreamPAsEither mode decoder session cypher params =
-  withSessionBracketStream session mode cypher params (decodeResultStreamEither decoder)
-
--- | Run a lazy streaming read query inside a managed 'Session' transaction.
--- Handles @BEGIN@ (with pre-@BEGIN@ stale-socket recovery and @RetryConfig@
--- backoff, not covering post-@BEGIN@ failures), @COMMIT@, bookmark
--- propagation, routing-table invalidation, and connection lifecycle.
---
--- Note: folding the same stream twice runs two transactions. On early stop
--- (e.g. @Stream.take@, @Fold.one@, @Fold.head@, or an exact-size @Stream.take n@
--- that stops before polling EOF) or @ExceptT@\/@MaybeT@ aborts,
--- @Stream.bracketIO@ defers cleanup to garbage collection and rolls back the
--- transaction rather than committing; prefer 'withSessionStream' when you need
--- immediate, deterministic @DISCARD@ and commit on early exit.
-sessionReadStream :: (HasCallStack, MonadIO m, MonadCatch m) => Session -> Text -> Stream m Record
-sessionReadStream session cypher = sessionReadStreamP session cypher H.empty
-
--- | Like 'sessionReadStream' but with query parameters.
-sessionReadStreamP :: (HasCallStack, MonadIO m, MonadCatch m) => Session -> Text -> H.HashMap Text PS.Ps -> Stream m Record
-sessionReadStreamP = sessionStreamP ReadAccess
-
--- | Like 'sessionReadStream', running a streaming write query inside a managed
--- 'Session' transaction (with bookmark propagation, pre-@BEGIN@ recovery, and
--- routing-table invalidation).
---
--- Note: on early stop (including @Fold.one@ \/ @Fold.head@ on a single-row
--- @CREATE ... RETURN@ or an exact-size @Stream.take n@ that does not poll EOF)
--- or @ExceptT@\/@MaybeT@ aborts, @Stream.bracketIO@ holds server write locks
--- until garbage collection and then __rolls back__ the transaction; prefer
--- 'withSessionStream' whenever you need deterministic commit semantics.
-sessionWriteStream :: (HasCallStack, MonadIO m, MonadCatch m) => Session -> Text -> Stream m Record
-sessionWriteStream session cypher = sessionWriteStreamP session cypher H.empty
-
--- | Like 'sessionWriteStream' but with query parameters.
-sessionWriteStreamP :: (HasCallStack, MonadIO m, MonadCatch m) => Session -> Text -> H.HashMap Text PS.Ps -> Stream m Record
-sessionWriteStreamP = sessionStreamP WriteAccess
-
--- | Like 'sessionReadStream', decoding each record using a 'RowDecoder' and
--- throwing 'DecodeError' (rolling back the transaction) on the first bad row.
-sessionReadStreamAs :: (HasCallStack, MonadIO m, MonadCatch m) => RowDecoder a -> Session -> Text -> Stream m a
-sessionReadStreamAs decoder session cypher =
-  sessionReadStreamPAs decoder session cypher H.empty
-
--- | Like 'sessionReadStreamP', decoding each record using a 'RowDecoder' and
--- throwing 'DecodeError' (rolling back the transaction) on the first bad row.
-sessionReadStreamPAs
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RowDecoder a -> Session -> Text -> H.HashMap Text PS.Ps -> Stream m a
-sessionReadStreamPAs = sessionStreamPAs ReadAccess
-
--- | Like 'sessionReadStreamPAs', yielding @'Either' 'DecodeError' a@ per record
--- so malformed rows do not abort or roll back the transaction.
-sessionReadStreamPAsEither
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RowDecoder a -> Session -> Text -> H.HashMap Text PS.Ps -> Stream m (Either DecodeError a)
-sessionReadStreamPAsEither = sessionStreamPAsEither ReadAccess
-
--- | Like 'sessionWriteStream', decoding each record using a 'RowDecoder' and
--- throwing 'DecodeError' (__rolling back the entire write transaction__) on the
--- first bad row.
-sessionWriteStreamAs :: (HasCallStack, MonadIO m, MonadCatch m) => RowDecoder a -> Session -> Text -> Stream m a
-sessionWriteStreamAs decoder session cypher =
-  sessionWriteStreamPAs decoder session cypher H.empty
-
--- | Like 'sessionWriteStreamP', decoding each record using a 'RowDecoder' and
--- throwing 'DecodeError' (__rolling back the entire write transaction__) on the
--- first bad row.
-sessionWriteStreamPAs
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RowDecoder a -> Session -> Text -> H.HashMap Text PS.Ps -> Stream m a
-sessionWriteStreamPAs = sessionStreamPAs WriteAccess
-
--- | Like 'sessionWriteStreamPAs', yielding @'Either' 'DecodeError' a@ per
--- record so malformed rows do not abort or roll back the write transaction
--- (commits when consumed to EOF).
-sessionWriteStreamPAsEither
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => RowDecoder a -> Session -> Text -> H.HashMap Text PS.Ps -> Stream m (Either DecodeError a)
-sessionWriteStreamPAsEither = sessionStreamPAsEither WriteAccess
+-- * On 'Database.Bolty.RollbackTx', rolls back cleanly and returns
+--   @'Database.Bolty.TxRolledBack' (val, meta)@ without updating session
+--   bookmarks or sending telemetry.
+-- * On 'Database.Bolty.CommitTx', explicit server rejections
+--   ('ResponseErrorFailure', 'ResponseErrorIgnored') and pre-send state errors
+--   ('InvalidState') propagate as exceptions (preserving healthy @Ready@
+--   connections), while genuinely ambiguous wire\/timeout @COMMIT@ failures
+--   mark the connection @Defunct@ and return
+--   @'Database.Bolty.TxCommitUnconfirmed' (val, meta) err@.
+-- * On a routed session, refreshes the routing table and retries once if all
+--   cached servers fail, a per-address pool is evicted, or a demoted server
+--   rejects @BEGIN@ with a routing error (never re-running the callback).
+withSessionStreamOutcome
+  :: (HasCallStack, MonadIO m, MonadMask m)
+  => StreamOptions
+  -> Session
+  -> TxConfig
+  -> Text
+  -> HM.HashMap Text PS.Ps
+  -> (ResultStream m -> m (a, TxDecision))
+  -> m (TxOutcome (a, QueryMeta))
+withSessionStreamOutcome opts = withSessionStreamOutcomeFetch (soFetchSize opts)
 
 
 -- ---------------------------------------------------------------------------
 -- Batched streaming writes (UNWIND sink)
 -- ---------------------------------------------------------------------------
 
+writeBatchesWithLift
+  :: forall m. (HasCallStack, Monad m)
+  => (forall x. IO x -> m x)
+  -> Int
+  -> Connection
+  -> Text
+  -> Text
+  -> HM.HashMap Text PS.Ps
+  -> Stream m PS.Ps
+  -> m Int
+writeBatchesWithLift liftToM batchSize conn cypher paramName extraParams stream = do
+  when (batchSize <= 0) $
+    liftToM $ do
+      let err = WrongMessageFormat "writeBatches batchSize must be > 0"
+      BI.fireErrorLogger conn cypher extraParams (toException err) 0
+      throwIO err
+  Stream.fold Fold.sum
+    . Stream.mapM flushBatch
+    $ Stream.groupsOf batchSize (Fold.tee Fold.length Fold.toList) stream
+  where
+    flushBatch :: (Int, [PS.Ps]) -> m Int
+    flushBatch (len, items) = do
+      let batchPs = PS.PsList (V.fromListN len items)
+          params  = HM.insert paramName batchPs extraParams
+      liftToM $ void $ BI.queryPIO' conn cypher params
+      pure len
+
 -- | Consume a stream of PackStream values in fixed-size batches, executing
 -- @cypher@ once per batch with the batch list bound to @paramName@.
 --
 -- * Connection must be in @Ready@ or @TXready@ state; an empty stream executes
 --   zero queries and returns @0@.
--- * Throws 'WrongMessageFormat' if @batchSize <= 0@.
--- * __Atomicity:__ each batch executes a separate 'queryPIO'' call. On a
---   @Ready@ (auto-commit) connection, earlier batches stay committed if a later
---   batch fails; wrap in 'Database.Bolty.withTransaction' or
+-- * Throws 'WrongMessageFormat' (and fires @queryErrorLogger@) if
+--   @batchSize <= 0@.
+-- * __Atomicity:__ each batch executes a separate query call. On a @Ready@
+--   (auto-commit) connection, earlier batches stay committed if a later batch
+--   fails; wrap in 'Database.Bolty.withTransaction' or
 --   'Database.Bolty.withBoltTransaction' if you need all-or-nothing atomicity.
--- * Returned records from each batch query are buffered and discarded by
---   'queryPIO'', so keep @cypher@ side-effect-only (no large @RETURN@ clause)
---   to maintain @O(batchSize)@ memory usage.
+-- * Returned records from each batch query are buffered and discarded, so keep
+--   @cypher@ side-effect-only (no large @RETURN@ clause) to maintain
+--   @O(batchSize)@ memory usage.
 --
 -- @
 -- written <-
@@ -597,30 +367,51 @@ writeBatches
   -> Stream m PS.Ps
   -> m Int
 writeBatches batchSize conn cypher paramName =
-  writeBatchesP batchSize conn cypher paramName H.empty
+  writeBatchesP batchSize conn cypher paramName HM.empty
 
 -- | Like 'writeBatches', merging additional static parameters into each batch
 -- execution (the batch parameter @paramName@ overrides any key of the same name).
 -- Same atomicity, state, and @O(batchSize)@ memory caveats as 'writeBatches' apply.
 writeBatchesP
-  :: forall m. (HasCallStack, MonadIO m)
+  :: (HasCallStack, MonadIO m)
   => Int
   -> Connection
   -> Text
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> Stream m PS.Ps
   -> m Int
-writeBatchesP batchSize conn cypher paramName extraParams stream = do
-  when (batchSize <= 0) $
-    liftIO $ throwIO $ WrongMessageFormat "writeBatches batchSize must be > 0"
-  Stream.fold Fold.sum
-    . Stream.mapM flushBatch
-    $ Stream.groupsOf batchSize (Fold.tee Fold.length Fold.toList) stream
-  where
-    flushBatch :: (Int, [PS.Ps]) -> m Int
-    flushBatch (len, items) = do
-      let batchPs = PS.PsList (V.fromListN len items)
-          params  = H.insert paramName batchPs extraParams
-      liftIO $ void $ queryPIO' conn cypher params
-      pure len
+writeBatchesP = writeBatchesWithLift liftIO
+
+-- | Like 'writeBatches', operating directly inside any @t'Bolty' :> es@ effect
+-- stack (including t'Database.Bolty.BoltM') without requiring @IOE :> es@.
+--
+-- @
+-- ingestEvents :: Bolt.Bolty :> es => Stream (Eff es) Ps -> Eff es Int
+-- ingestEvents evs = Bolt.withBoltTransaction $
+--   BoltS.writeBoltBatches 500 \"UNWIND $batch AS row CREATE (:Event {id: row})\" \"batch\" evs
+-- @
+writeBoltBatches
+  :: (HasCallStack, Bolty :> es)
+  => Int
+  -> Text
+  -> Text
+  -> Stream (Eff es) PS.Ps
+  -> Eff es Int
+writeBoltBatches batchSize cypher paramName =
+  writeBoltBatchesP batchSize cypher paramName HM.empty
+
+-- | Like 'writeBoltBatches', merging additional static parameters into each
+-- batch execution (the batch parameter @paramName@ overrides any key of the
+-- same name).
+writeBoltBatchesP
+  :: (HasCallStack, Bolty :> es)
+  => Int
+  -> Text
+  -> Text
+  -> HM.HashMap Text PS.Ps
+  -> Stream (Eff es) PS.Ps
+  -> Eff es Int
+writeBoltBatchesP batchSize cypher paramName extraParams stream = do
+  conn <- askConnection
+  writeBatchesWithLift unsafeEff_ batchSize conn cypher paramName extraParams stream

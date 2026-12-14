@@ -1,45 +1,37 @@
--- | Internal pool, routing, and session streaming helpers.
+-- | Internal pool, routing, and session bracketed streaming helpers.
 -- Not part of the public API.
 module Database.Bolty.Streamly.Internal.Session
-  ( -- * Bracketed streaming helpers
-    withPoolStreamFetch
+  ( withPoolStreamFetch
   , withRoutingStreamFetch
-  , withSessionStreamFetch
-    -- * Unbracketed bracketIO stream helpers
-  , withPoolBracketStream
-  , withRoutingBracketStream
-  , withSessionBracketStream
+  , withSessionStreamConfigFetch
+  , withSessionStreamOutcomeFetch
   ) where
 
-import           Control.Exception                       (SomeAsyncException, SomeException,
+import           Control.Exception                       (SomeAsyncException, SomeException, catch,
                                                           finally, fromException, mask, mask_,
                                                           onException, throwIO, try)
 import           Control.Monad                           (unless, void)
-import           Control.Monad.Catch                     (MonadCatch, MonadMask)
+import           Control.Monad.Catch                     (MonadMask)
 import qualified Control.Monad.Catch                     as MC
 import           Control.Monad.IO.Class                  (MonadIO, liftIO)
 import           Data.Foldable                           (forM_)
-import qualified Data.HashMap.Lazy                       as H
+import qualified Data.HashMap.Strict                     as HM
 import           Data.Int                                (Int64)
-import           Data.IORef                              (IORef, atomicModifyIORef', newIORef,
-                                                          readIORef, writeIORef)
+import           Data.IORef                              (IORef, atomicModifyIORef')
 import qualified Data.PackStream.Ps                      as PS
 import           Data.Text                               (Text)
 import qualified Data.Vector                             as V
-import           GHC.Stack                               (HasCallStack)
-import           Streamly.Data.Stream                    (Stream)
-import qualified Streamly.Data.Stream                    as Stream
+import           GHC.Stack                               (HasCallStack, withFrozenCallStack)
 
+import           Database.Bolty                          (sendTelemetry)
 import           Database.Bolty.AccessMode               (AccessMode(..))
-import qualified Database.Bolty.Connection.Pipe          as P
-import           Database.Bolty.Connection.Type          (Error(RoutingTableError), ServerState(..))
-import           Database.Bolty.Message.Request          (Begin(Begin), TelemetryApi(..))
-import           Database.Bolty.Message.Response         (QueryMeta)
+import qualified Database.Bolty.Internal                 as BI
 import           Database.Bolty.Pool                     (BoltPool, CheckedOutConnection,
                                                           PreBeginUnavailable(..),
                                                           acquireConnection, cocConnection,
                                                           isConnectionError, releaseConnection,
-                                                          releaseConnectionOnError, retryTxLoop)
+                                                          releaseConnectionOnError, retryTxLoop,
+                                                          shouldInvalidateRouting)
 import           Database.Bolty.Routing                  (RoutingPool, acquireRoutingConnection,
                                                           invalidateRoutingTable, rpRoutingDb)
 import           Database.Bolty.Session                  (BookmarkManager, Session,
@@ -48,6 +40,9 @@ import           Database.Bolty.Session                  (BookmarkManager, Sessi
                                                           sPool, sRetry, sTelemetrySent,
                                                           updateBookmark)
 import           Database.Bolty.Streamly.Internal.Cursor
+import           Database.Bolty.Types                    (Error(..), QueryMeta, ServerState(..),
+                                                          TelemetryApi(..), TxConfig(..),
+                                                          TxDecision(..), TxOutcome(..))
 
 
 -- ---------------------------------------------------------------------------
@@ -62,10 +57,11 @@ withCheckedOutStreamFetch
   -> Maybe (IO ())
   -> Maybe Int64
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
-withCheckedOutStreamFetch acquireCoc mode mDb mOnRouteErr mFetchSize cypher params action =
+withCheckedOutStreamFetch acquireCoc mode mDb mOnRouteErr mFetchSize cypher params action = do
+  liftIO $ forM_ mFetchSize (validateFetchSize "StreamOptions soFetchSize")
   MC.bracket
     (liftIO acquireCoc)
     (liftIO . releaseConnection)
@@ -86,7 +82,7 @@ withPoolStreamFetch
   => Maybe Int64
   -> BoltPool
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
 withPoolStreamFetch mFetchSize pool =
@@ -98,7 +94,7 @@ withRoutingStreamFetch
   -> RoutingPool
   -> AccessMode
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
 withRoutingStreamFetch mFetchSize rp mode =
@@ -109,18 +105,19 @@ withRoutingStreamFetch mFetchSize rp mode =
     (Just (invalidateRoutingTable rp))
     mFetchSize
 
-withSessionStreamFetch
+withSessionStreamConfigFetch
   :: (HasCallStack, MonadIO m, MonadMask m)
   => Maybe Int64
   -> Session
-  -> AccessMode
+  -> TxConfig
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
-withSessionStreamFetch mFetchSize sess mode cypher params action =
+withSessionStreamConfigFetch mFetchSize sess txCfg cypher params action = do
+  liftIO $ forM_ mFetchSize (validateFetchSize "StreamOptions soFetchSize")
   fst <$> MC.generalBracket
-    (liftIO $ acquireSessionTx sess mode)
+    (liftIO $ acquireSessionTx sess txCfg)
     (\coc exitCase -> case exitCase of
       MC.ExitCaseSuccess _ ->
         liftIO $ commitAndRelease (sBookmarks sess) (sTelemetrySent sess) (sessionRoutingInvalidator (sPool sess)) coc
@@ -140,208 +137,172 @@ withSessionStreamFetch mFetchSize sess mode cypher params action =
          params
          action)
 
-
--- ---------------------------------------------------------------------------
--- Unbracketed pool, routing, and session streaming (Stream.bracketIO)
--- ---------------------------------------------------------------------------
-
-acquireCheckedOutCursor
-  :: HasCallStack
-  => IO CheckedOutConnection
-  -> AccessMode
-  -> Maybe Text
-  -> Maybe (IO ())
-  -> Maybe Int64
-  -> Text
-  -> H.HashMap Text PS.Ps
-  -> IO (CheckedOutConnection, Cursor, IORef Bool)
-acquireCheckedOutCursor acquireCoc mode mDb mOnRouteErr mFetchSize cypher params = mask $ \restore -> do
-  coc <- acquireCoc
-  cur <- restore (openCursorWithModeDb mFetchSize (cocConnection coc) mode mDb mOnRouteErr cypher params)
-           `onException` releaseConnection coc
-  releasedRef <- newIORef False
-  pure (coc, cur, releasedRef)
-
-releasePoolCursor :: (CheckedOutConnection, Cursor, IORef Bool) -> IO ()
-releasePoolCursor (coc, cur, releasedRef) = mask_ $ do
-  alreadyReleased <- atomicModifyIORef' releasedRef (\r -> (True, r))
-  unless alreadyReleased $
-    void (closeCursor cur) `finally` releaseConnection coc
-
-withCheckedOutBracketStream
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => IO CheckedOutConnection
-  -> AccessMode
-  -> Maybe Text
-  -> Maybe (IO ())
-  -> Maybe Int64
-  -> Text
-  -> H.HashMap Text PS.Ps
-  -> (ResultStream m -> Stream m a)
-  -> Stream m a
-withCheckedOutBracketStream acquireCoc mode mDb mOnRouteErr mFetchSize cypher params project =
-  Stream.bracketIO
-    (acquireCheckedOutCursor acquireCoc mode mDb mOnRouteErr mFetchSize cypher params)
-    releasePoolCursor
-    (\(_, cur, _) -> project (cursorResultStream cur))
-
-withPoolBracketStream
-  :: (HasCallStack, MonadIO m, MonadCatch m)
+withSessionStreamOutcomeFetch
+  :: (HasCallStack, MonadIO m, MonadMask m)
   => Maybe Int64
-  -> BoltPool
+  -> Session
+  -> TxConfig
   -> Text
-  -> H.HashMap Text PS.Ps
-  -> (ResultStream m -> Stream m a)
-  -> Stream m a
-withPoolBracketStream mFetchSize pool =
-  withCheckedOutBracketStream (acquireConnection pool) WriteAccess Nothing Nothing mFetchSize
-
-withRoutingBracketStream
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => Maybe Int64
-  -> RoutingPool
-  -> AccessMode
-  -> Text
-  -> H.HashMap Text PS.Ps
-  -> (ResultStream m -> Stream m a)
-  -> Stream m a
-withRoutingBracketStream mFetchSize rp mode =
-  withCheckedOutBracketStream
-    (acquireRoutingConnection rp mode)
-    mode
-    (rpRoutingDb rp)
-    (Just (invalidateRoutingTable rp))
-    mFetchSize
-
-withSessionBracketStream
-  :: (HasCallStack, MonadIO m, MonadCatch m)
-  => Session
-  -> AccessMode
-  -> Text
-  -> H.HashMap Text PS.Ps
-  -> (ResultStream m -> Stream m a)
-  -> Stream m a
-withSessionBracketStream sess mode cypher params project =
-  Stream.bracketIO
-    (sessionAcquireCursor sess mode cypher params)
-    (sessionCleanupCursor (sBookmarks sess) (sTelemetrySent sess) (sessionRoutingInvalidator (sPool sess)))
-    (\(_, cur, completedRef, _) ->
-       Stream.append
-         (project (cursorResultStream cur))
-         (Stream.concatEffect (liftIO (writeIORef completedRef True) >> pure Stream.nil)))
+  -> HM.HashMap Text PS.Ps
+  -> (ResultStream m -> m (a, TxDecision))
+  -> m (TxOutcome (a, QueryMeta))
+withSessionStreamOutcomeFetch mFetchSize sess txCfg cypher params action = do
+  liftIO $ forM_ mFetchSize (validateFetchSize "StreamOptions soFetchSize")
+  (_, mOutcome) <- MC.generalBracket
+    (liftIO $ acquireSessionTxOnce sess txCfg)
+    (\coc exitCase -> case exitCase of
+      MC.ExitCaseSuccess ((val, decision), meta) ->
+        liftIO $ Just <$> finishSessionOutcome
+          (sBookmarks sess) (sTelemetrySent sess) (sessionRoutingInvalidator (sPool sess))
+          coc (val, meta) decision
+      MC.ExitCaseException _ ->
+        liftIO (rollbackOnAbortAndRelease coc) >> pure Nothing
+      MC.ExitCaseAbort ->
+        liftIO (rollbackOnAbortAndRelease coc) >> pure Nothing)
+    (\coc ->
+       withQueryStreamWithLift
+         liftIO
+         mFetchSize
+         (cocConnection coc)
+         WriteAccess
+         Nothing
+         (sessionRoutingInvalidator (sPool sess))
+         cypher
+         params
+         action)
+  case mOutcome of
+    Just outcome -> pure outcome
+    Nothing      -> MC.throwM $ WrongMessageFormat "withSessionStreamOutcome: missing transaction outcome"
 
 
 -- ---------------------------------------------------------------------------
--- Session transaction lifecycle (pre-BEGIN retry, commit, rollback)
+-- Session transaction lifecycle (DB validation, pre-BEGIN retry, commit/outcome)
 -- ---------------------------------------------------------------------------
 
 sessionRoutingInvalidator :: SessionPool -> Maybe (IO ())
-sessionRoutingInvalidator (DirectPool _) = Nothing
+sessionRoutingInvalidator (DirectPool _)  = Nothing
 sessionRoutingInvalidator (RoutedPool rp) = Just (invalidateRoutingTable rp)
+
+resolveSessionDb :: HasCallStack => Session -> Maybe Text -> IO (Maybe Text)
+resolveSessionDb sess mTxDb = withFrozenCallStack $
+  case (mTxDb, (sConfig sess).database) of
+    (Nothing, sDb) -> pure sDb
+    (Just tDb, Just sDb)
+      | tDb == sDb -> pure (Just tDb)
+      | otherwise  -> throwIO $ WrongMessageFormat $
+          "TxConfig txDatabase (" <> tDb <> ") does not match Session database (" <> sDb <> ")"
+    (Just tDb, Nothing) -> case sPool sess of
+      DirectPool _ -> pure (Just tDb)
+      RoutedPool _ -> throwIO $ WrongMessageFormat $
+        "TxConfig txDatabase (" <> tDb <> ") does not match RoutingPool routingDb (Nothing / default database)"
+
+mergeSessionBookmarks :: BookmarkManager -> V.Vector Text -> IO (V.Vector Text)
+mergeSessionBookmarks bmMgr extraBms = do
+  sessionBms <- getBookmarks bmMgr
+  let base = V.fromList sessionBms
+  pure $ if V.null extraBms then base else base <> extraBms
+
+mkSessionBegin :: BookmarkManager -> TxConfig -> Maybe Text -> IO BI.Begin
+mkSessionBegin bmMgr txCfg effectiveDb = do
+  bms <- mergeSessionBookmarks bmMgr (txBookmarks txCfg)
+  pure $ BI.txConfigToBegin txCfg { txDatabase = effectiveDb, txBookmarks = bms }
+
+acquireRoutedCoc :: HasCallStack => RoutingPool -> AccessMode -> IO CheckedOutConnection
+acquireRoutedCoc rp mode = do
+  eCoc <- BI.trySync (acquireRoutingConnection rp mode)
+  case eCoc of
+    Right c -> pure c
+    Left err
+      | isConnectionError err -> throwIO (PreBeginUnavailable err)
+      | Just (RoutingTableError _) <- fromException @Error err ->
+          throwIO (PreBeginUnavailable err)
+      | otherwise -> throwIO err
+
+acquireBeginWithRetry
+  :: HasCallStack
+  => IO CheckedOutConnection
+  -> IO BI.Begin
+  -> (SomeException -> IO CheckedOutConnection)
+  -> (SomeException -> IO CheckedOutConnection)
+  -> IO CheckedOutConnection
+acquireBeginWithRetry acquireCoc mkBegin onConnExhausted onRoutingErr = mask $ \restore ->
+  let go canRetryBegin = do
+        beginMsg <- mkBegin
+        coc <- acquireCoc
+        res <- BI.trySync (restore (BI.beginTx (cocConnection coc) beginMsg))
+                 `onException` releaseConnectionOnError coc
+        case res of
+          Right () -> pure coc
+          Left err
+            | isConnectionError err -> do
+                releaseConnectionOnError coc
+                if canRetryBegin
+                  then go False
+                  else onConnExhausted err
+            | maybe False shouldInvalidateRouting (fromException @Error err) -> do
+                releaseConnection coc
+                onRoutingErr err
+            | otherwise -> do
+                releaseConnection coc
+                throwIO err
+  in go True
 
 -- | Acquire a session connection and run @BEGIN@ with pre-@BEGIN@ stale-socket
 -- recovery (1 immediate stale-socket retry per attempt) and @sRetry@ backoff
--- on transient\/routing errors (matching @bolty@'s @Session@).
-acquireSessionTx :: HasCallStack => Session -> AccessMode -> IO CheckedOutConnection
-acquireSessionTx sess mode = case sPool sess of
-  DirectPool pool ->
-    retryTxLoop (sRetry sess) Nothing $
-      acquireBeginWithRetry (acquireConnection pool) throwIO
-  RoutedPool rp ->
-    -- On routed pools, acquireRoutingConnection's tryRoundRobin already
-    -- invalidated rp if all candidate addresses failed, and leaves a newly
-    -- refreshed table intact on concurrent per-address pool eviction
-    -- (RoutingTableError). Wrapping both in PreBeginUnavailable lets
-    -- retryTxLoop retry without double-invalidating the newer table.
-    -- Note: bolty 0.4.0.0 exports acquireRoutingConnection without a non-CPS
-    -- per-address BEGIN failover helper, so stale-socket BEGIN failures share
-    -- 1 immediate retry per attempt across candidate servers before invalidating
-    -- the routing table and letting retryTxLoop retry.
-    retryTxLoop (sRetry sess) (Just (invalidateRoutingTable rp)) $
-      acquireBeginWithRetry
-        (acquireRoutedCoc rp)
-        (\err -> invalidateRoutingTable rp >> throwIO (PreBeginUnavailable err))
-  where
-    mkBegin = do
-      bms <- getBookmarks (sBookmarks sess)
-      pure $ Begin (V.fromList bms) Nothing H.empty mode (sConfig sess).database Nothing
+-- on transient\/routing errors (matching @bolty@'s @withSessionTxConfig@).
+acquireSessionTx :: HasCallStack => Session -> TxConfig -> IO CheckedOutConnection
+acquireSessionTx sess txCfg = do
+  effectiveDb <- resolveSessionDb sess (txDatabase txCfg)
+  let mkBegin = mkSessionBegin (sBookmarks sess) txCfg effectiveDb
+      mode    = txMode txCfg
+  case sPool sess of
+    DirectPool pool ->
+      retryTxLoop (sRetry sess) Nothing $
+        acquireBeginWithRetry (acquireConnection pool) mkBegin throwIO throwIO
+    RoutedPool rp ->
+      retryTxLoop (sRetry sess) (Just (invalidateRoutingTable rp)) $
+        acquireBeginWithRetry
+          (acquireRoutedCoc rp mode)
+          mkBegin
+          (\err -> invalidateRoutingTable rp >> throwIO (PreBeginUnavailable err))
+          throwIO
 
-    acquireRoutedCoc rp = do
-      eCoc <- P.trySync (acquireRoutingConnection rp mode)
-      case eCoc of
-        Right c -> pure c
-        Left err
-          | isConnectionError err -> throwIO (PreBeginUnavailable err)
-          | Just (RoutingTableError _) <- fromException @Error err ->
-              throwIO (PreBeginUnavailable err)
-          | otherwise -> throwIO err
+-- | Single-attempt pre-@BEGIN@ acquisition for 'withSessionStreamOutcomeFetch'
+-- (matching @bolty@'s @withSessionTxOutcome@). On a routed session, refreshes
+-- the routing table and retries once if all cached servers fail, a per-address
+-- pool is evicted, or a demoted server rejects @BEGIN@ with a routing error.
+acquireSessionTxOnce :: HasCallStack => Session -> TxConfig -> IO CheckedOutConnection
+acquireSessionTxOnce sess txCfg = do
+  effectiveDb <- resolveSessionDb sess (txDatabase txCfg)
+  let mkBegin = mkSessionBegin (sBookmarks sess) txCfg effectiveDb
+      mode    = txMode txCfg
+  case sPool sess of
+    DirectPool pool ->
+      acquireBeginWithRetry (acquireConnection pool) mkBegin throwIO throwIO
+        `catch` \(PreBeginUnavailable orig) -> throwIO orig
+    RoutedPool rp ->
+      let runOnce =
+            acquireBeginWithRetry
+              (acquireRoutedCoc rp mode)
+              mkBegin
+              (\err -> invalidateRoutingTable rp >> throwIO (PreBeginUnavailable err))
+              (\err -> invalidateRoutingTable rp >> throwIO (PreBeginUnavailable err))
+      in runOnce `catch` \(PreBeginUnavailable _) ->
+           runOnce `catch` \(PreBeginUnavailable orig) -> throwIO orig
 
-    acquireBeginWithRetry
-      :: IO CheckedOutConnection
-      -> (SomeException -> IO CheckedOutConnection)
-      -> IO CheckedOutConnection
-    acquireBeginWithRetry acquireCoc onExhausted = mask $ \restore ->
-      let go canRetryBegin = do
-            coc <- acquireCoc
-            beginMsg <- mkBegin
-            res <- P.trySync (restore (P.beginTx (cocConnection coc) beginMsg))
-                     `onException` releaseConnectionOnError coc
-            case res of
-              Right () -> pure coc
-              Left err
-                | isConnectionError err -> do
-                    releaseConnectionOnError coc
-                    if canRetryBegin
-                      then go False
-                      else onExhausted err
-                | otherwise -> do
-                    releaseConnection coc
-                    throwIO err
-      in go True
-
--- | Acquire a session connection, begin a transaction, and open the query cursor.
-sessionAcquireCursor
-  :: HasCallStack
-  => Session -> AccessMode -> Text -> H.HashMap Text PS.Ps
-  -> IO (CheckedOutConnection, Cursor, IORef Bool, IORef Bool)
-sessionAcquireCursor sess mode cypher params = mask $ \restore -> do
-  coc <- acquireSessionTx sess mode
-  let mOnRouteErr = sessionRoutingInvalidator (sPool sess)
-  cur <- restore (openCursorWithModeDb Nothing (cocConnection coc) WriteAccess Nothing mOnRouteErr cypher params)
-           `onException` rollbackOnAbortAndRelease coc
-  completedRef <- newIORef False
-  releasedRef  <- newIORef False
-  pure (coc, cur, completedRef, releasedRef)
-
--- | Close the cursor (sending DISCARD if stopped early), then commit if the
--- stream ran to completion or roll back cleanly via 'P.tryRollback' otherwise
--- (avoiding secondary @queryErrorLogger@ entries on unwind). Idempotent.
-sessionCleanupCursor
-  :: BookmarkManager
-  -> IORef Bool
-  -> Maybe (IO ())
-  -> (CheckedOutConnection, Cursor, IORef Bool, IORef Bool)
-  -> IO ()
-sessionCleanupCursor bookmarks telemetrySent mOnRouteErr (coc, cur, completedRef, releasedRef) = mask_ $ do
-  alreadyReleased <- atomicModifyIORef' releasedRef (\r -> (True, r))
-  unless alreadyReleased $ do
-    void (closeCursor cur) `onException` releaseConnectionOnError coc
-    let conn = cocConnection coc
-    completed <- readIORef completedRef
-    st <- P.getState conn
-    if completed && st == TXready
-      then commitAndRelease bookmarks telemetrySent mOnRouteErr coc
-      else rollbackOnAbortAndRelease coc
+sendSessionTelemetryOnce :: IORef Bool -> BI.Connection -> IO ()
+sendSessionTelemetryOnce sentRef conn = do
+  alreadySent <- atomicModifyIORef' sentRef (True,)
+  unless alreadySent $
+    void $ BI.trySync (sendTelemetry conn ManagedTransactions)
 
 commitAndRelease :: BookmarkManager -> IORef Bool -> Maybe (IO ()) -> CheckedOutConnection -> IO ()
 commitAndRelease bookmarks telemetrySent mOnRouteErr coc = mask_ $ do
   let conn = cocConnection coc
   result <- try @SomeException $ do
-    mbBookmark <- P.commitTx conn
+    mbBookmark <- BI.commitTx conn
     forM_ mbBookmark (updateBookmark bookmarks)
-    alreadySent <- atomicModifyIORef' telemetrySent (True,)
-    unless alreadySent $
-      void $ P.trySync (P.sendTelemetry conn ManagedTransactions)
+    sendSessionTelemetryOnce telemetrySent conn
   case result of
     Right () -> releaseConnection coc
     Left err
@@ -351,12 +312,48 @@ commitAndRelease bookmarks telemetrySent mOnRouteErr coc = mask_ $ do
           releaseConnection coc
           throwIO err
       | otherwise -> do
-          (maybeInvalidateOnErr mOnRouteErr err >> P.tryRollback conn)
+          (maybeInvalidateOnErr mOnRouteErr err >> BI.tryRollback conn)
             `finally` releaseConnection coc
           throwIO err
 
--- | Roll back on exception\/abort\/early-stop unwind using 'P.tryRollback' so
--- cleanup never emits secondary @queryErrorLogger@ entries, matching @bolty@.
+finishSessionOutcome
+  :: BookmarkManager
+  -> IORef Bool
+  -> Maybe (IO ())
+  -> CheckedOutConnection
+  -> a
+  -> TxDecision
+  -> IO (TxOutcome a)
+finishSessionOutcome _ _ _ coc val RollbackTx = mask_ $ do
+  rollbackOnAbortAndRelease coc
+  pure (TxRolledBack val)
+finishSessionOutcome bookmarks telemetrySent mOnRouteErr coc val CommitTx = mask_ $ do
+  let conn = cocConnection coc
+  commitRes <- BI.trySync (BI.commitTx conn) `onException` releaseConnection coc
+  case commitRes of
+    Right mBm -> do
+      (forM_ mBm (updateBookmark bookmarks) >> sendSessionTelemetryOnce telemetrySent conn)
+        `finally` releaseConnection coc
+      pure (TxCommitted val mBm)
+    Left err -> case fromException @Error err of
+      Just (ResponseErrorFailure _ _) -> do
+        maybeInvalidateOnErr mOnRouteErr err `finally` releaseConnection coc
+        throwIO err
+      Just ResponseErrorIgnored -> do
+        maybeInvalidateOnErr mOnRouteErr err `finally` releaseConnection coc
+        throwIO err
+      Just (InvalidState _ _) -> do
+        (maybeInvalidateOnErr mOnRouteErr err >> BI.tryRollback conn)
+          `finally` releaseConnection coc
+        throwIO err
+      _ -> do
+        (maybeInvalidateOnErr mOnRouteErr err >> BI.setState conn Defunct)
+          `finally` releaseConnection coc
+        pure (TxCommitUnconfirmed val err)
+
+-- | Roll back on exception\/abort\/explicit-rollback unwind using
+-- 'BI.tryRollback' so cleanup never emits secondary @queryErrorLogger@ entries,
+-- matching @bolty@.
 rollbackOnAbortAndRelease :: CheckedOutConnection -> IO ()
 rollbackOnAbortAndRelease coc = mask_ $
-  P.tryRollback (cocConnection coc) `finally` releaseConnection coc
+  BI.tryRollback (cocConnection coc) `finally` releaseConnection coc

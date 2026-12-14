@@ -5,11 +5,12 @@ cabal-version: 1.18
 -- see: https://github.com/sol/hpack
 
 name:           bolty-streamly
-version:        0.3.0.0
+version:        0.4.0.0
 synopsis:       Streamly streaming interface for bolty Neo4j driver
-description:    Streaming queries over Neo4j using streamly streams.
-                Wraps bolty's query functions with streamly's Stream type for
-                lazy record-by-record consumption.
+description:    Streaming queries and batched UNWIND writes over Neo4j using streamly streams.
+                Wraps bolty's Bolt 4.4-5.4 protocol with bracketed, constant-memory record and
+                chunk streaming, deterministic DISCARD cleanup, compiled RowDecoder streams,
+                and pure effectful (Bolty :> es) support.
 category:       Database
 homepage:       https://github.com/philippedev101/bolty-streamly#readme
 bug-reports:    https://github.com/philippedev101/bolty-streamly/issues
@@ -52,10 +53,10 @@ library
   ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe
   build-depends:
       base >=4.18 && <4.22
-    , bolty >=0.4.0.0 && <0.5
+    , bolty >=0.5.0.0 && <0.6
     , effectful-core >=2.3 && <2.8
     , exceptions ==0.10.*
-    , packstream-bolt >=0.1.1.0 && <0.2
+    , packstream-bolt >=0.2.0.0 && <0.3
     , streamly-core ==0.2.*
     , text >=2.0 && <2.2
     , unordered-containers >=0.2.10 && <0.3
@@ -81,11 +82,11 @@ test-suite bolty-streamly-integration
   ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction
   build-depends:
       base >=4.18 && <4.22
-    , bolty >=0.4.0.0 && <0.5
+    , bolty >=0.5.0.0 && <0.6
     , bolty-streamly
     , data-default >=0.7 && <0.9
     , effectful-core >=2.3 && <2.8
-    , packstream-bolt >=0.1.1.0 && <0.2
+    , packstream-bolt >=0.2.0.0 && <0.3
     , sandwich >=0.2 && <0.4
     , streamly-core ==0.2.*
     , text >=2.0 && <2.2
@@ -115,7 +116,7 @@ test-suite bolty-streamly-test
   ghc-options: -Weverything -Wno-all-missed-specialisations -Wno-implicit-prelude -Wno-missed-specialisations -Wno-missing-import-lists -Wno-missing-safe-haskell-mode -Wno-name-shadowing -Wno-prepositive-qualified-module -Wno-safe -Wno-unsafe -threaded -rtsopts -with-rtsopts=-N -Wno-missing-export-lists -Wno-missing-local-signatures -Wno-monomorphism-restriction
   build-depends:
       base >=4.18 && <4.22
-    , bolty >=0.4.0.0 && <0.5
+    , bolty >=0.5.0.0 && <0.6
     , bolty-streamly
     , bytestring >=0.11 && <0.13
     , data-default >=0.7 && <0.9
@@ -123,7 +124,7 @@ test-suite bolty-streamly-test
     , exceptions ==0.10.*
     , mtl >=2.2 && <2.4
     , network >=3.1.2 && <3.3
-    , packstream-bolt >=0.1.1.0 && <0.2
+    , packstream-bolt >=0.2.0.0 && <0.3
     , sandwich >=0.2 && <0.4
     , streamly-core ==0.2.*
     , text >=2.0 && <2.2

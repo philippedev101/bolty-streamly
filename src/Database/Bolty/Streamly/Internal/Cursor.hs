@@ -1,70 +1,53 @@
--- | Internal cursor engine, stream decoders, and low-level PULL streaming.
+-- | Internal cursor engine and compiled stream decoders.
 -- Not part of the public API.
 module Database.Bolty.Streamly.Internal.Cursor
   ( ResultStream(..)
-    -- * Composable stream decoders
-  , decodeStreamEither
+    -- * Composable compiled stream decoders
   , decodeStream
-  , decodeChunkStreamEither
+  , decodeStreamEither
   , decodeChunkStream
-  , decodeOrThrowM
+  , decodeChunkStreamEither
     -- * Routing invalidation helper
   , maybeInvalidateOnErr
     -- * Cursor lifecycle
   , Cursor(..)
-  , requestRunStreamWithModeDbIO
-  , openCursor
+  , validateFetchSize
   , openCursorWithModeDb
   , pullNextChunk
   , closeCursorDetailed
   , closeCursor
   , cursorResultStreamWithLift
-  , cursorResultStream
   , withQueryStreamWithLift
-    -- * Low-level streaming
-  , pullStream
   ) where
 
-import           Control.Exception               (SomeException, fromException, mask, mask_,
-                                                  onException, throwIO, toException)
-import           Control.Monad                   (unless, void, when)
-import           Control.Monad.Catch             (MonadMask, MonadThrow)
-import qualified Control.Monad.Catch             as MC
-import           Control.Monad.IO.Class          (MonadIO, liftIO)
-import           Data.Either                     (fromRight)
-import           Data.Foldable                   (forM_)
-import qualified Data.HashMap.Lazy               as H
-import           Data.Int                        (Int64)
-import           Data.IORef                      (IORef, newIORef, readIORef, writeIORef)
-import           Data.Kind                       (Type)
-import           Data.Maybe                      (fromMaybe)
-import qualified Data.PackStream.Ps              as PS
-import           Data.PackStream.Result          (Result(..))
-import           Data.Text                       (Text)
-import qualified Data.Vector                     as V
-import           Data.Word                       (Word64)
-import           GHC.Clock                       (getMonotonicTimeNSec)
-import           GHC.Stack                       (HasCallStack)
-import           Streamly.Data.Stream            (Stream)
-import qualified Streamly.Data.Stream            as Stream
-import qualified Streamly.Data.Unfold            as Unfold
+import           Control.Exception       (SomeException, fromException, mask, mask_, throwIO,
+                                          toException)
+import           Control.Monad           (unless, void, when)
+import           Control.Monad.Catch     (MonadMask, MonadThrow)
+import qualified Control.Monad.Catch     as MC
+import           Data.Either             (fromRight)
+import           Data.Foldable           (forM_)
+import qualified Data.HashMap.Strict     as HM
+import           Data.Int                (Int64)
+import           Data.IORef              (IORef, newIORef, readIORef, writeIORef)
+import           Data.Kind               (Type)
+import           Data.Maybe              (fromMaybe)
+import qualified Data.PackStream.Ps      as PS
+import           Data.Text               (Text)
+import qualified Data.Vector             as V
+import           Data.Word               (Word64)
+import           GHC.Clock               (getMonotonicTimeNSec)
+import           GHC.Stack               (HasCallStack)
+import           Streamly.Data.Stream    (Stream)
+import qualified Streamly.Data.Stream    as Stream
+import qualified Streamly.Data.Unfold    as Unfold
 
-import           Database.Bolty.AccessMode       (AccessMode(..))
-import           Database.Bolty.Connection       (fireErrorLogger, requestDiscardIO,
-                                                  requestPullBatchIO,
-                                                  requestRunStreamWithModeIO)
-import qualified Database.Bolty.Connection.Pipe  as P
-import           Database.Bolty.Connection.Type  (Connection(..), Error(..), ServerState(..),
-                                                  isRoutingError)
-import           Database.Bolty.Decode           (DecodeError, RowDecoder, decodeRow)
-import           Database.Bolty.Logging          (QueryLog(..))
-import           Database.Bolty.Message.Request  (Pull(..), Request(..),
-                                                  RunAutoCommitTransaction(..),
-                                                  RunExplicitTransaction(..), defaultRunExtra)
-import           Database.Bolty.Message.Response (Failure(..), QueryMeta(..), Response(..),
-                                                  SuccessRun, makeResponseRunAutoCommitTransaction,
-                                                  successFields, successQid, successTFirst)
-import           Database.Bolty.Record           (Record)
+import           Database.Bolty.AccessMode (AccessMode)
+import           Database.Bolty.Decode     (DecodeError, RowDecoder, compileRowDecoder)
+import qualified Database.Bolty.Internal   as BI
+import           Database.Bolty.Pool       (shouldInvalidateRouting)
+import           Database.Bolty.Record     (Record)
+import           Database.Bolty.Types      (Error(..), QueryMeta, ServerState(..))
 
 
 -- ---------------------------------------------------------------------------
@@ -93,48 +76,73 @@ data ResultStream m = ResultStream
 
 
 -- ---------------------------------------------------------------------------
--- Composable stream decoders
+-- Composable compiled stream decoders
 -- ---------------------------------------------------------------------------
 
--- | Decode each record in a stream using a 'RowDecoder' and column headers,
--- yielding @'Either' 'DecodeError' a@ so callers can handle malformed rows
--- without aborting the stream.
-decodeStreamEither :: Monad m => RowDecoder a -> V.Vector Text -> Stream m Record -> Stream m (Either DecodeError a)
-decodeStreamEither decoder cols = fmap (decodeRow decoder cols)
-
--- | Decode each record in a stream using a 'RowDecoder' and column headers,
--- throwing 'DecodeError' on the first malformed row.
+-- | Compile a t'RowDecoder' once against @cols@ and decode each record in a
+-- stream, throwing t'DecodeError' on schema mismatches (such as
+-- 'Database.Bolty.Decode.MissingField' or
+-- 'Database.Bolty.Decode.IndexOutOfBounds', even when the stream yields zero
+-- rows) or on the first malformed row.
 --
--- Polymorphic in 'MonadThrow' so it composes inside both 'IO'\/'MonadIO'
--- stacks and pure @t'Database.Bolty.Bolty' :> es@ @effectful@ stacks (without
--- needing @IOE@).
+-- Polymorphic in t'MonadThrow' so it composes inside both 'IO' and
+-- t'Control.Monad.IO.Class.MonadIO' stacks as well as pure
+-- @t'Database.Bolty.Bolty' :> es@ @effectful@ stacks (without needing @IOE@).
 --
 -- @
 -- Stream.fold Fold.toList (decodeStream (field \"n\" int64) (rsFields rs) (rsRecords rs))
 -- @
 decodeStream :: MonadThrow m => RowDecoder a -> V.Vector Text -> Stream m Record -> Stream m a
-decodeStream decoder cols = Stream.mapM (decodeOrThrowM decoder cols)
+decodeStream decoder cols recs = case compileRowDecoder decoder cols of
+  Left err  -> Stream.concatEffect (MC.throwM err)
+  Right run -> Stream.mapM (either MC.throwM pure . run) recs
 
--- | Decode each chunk of records into @V.Vector ('Either' 'DecodeError' a)@
--- so callers can inspect or log malformed rows without aborting the stream.
-decodeChunkStreamEither
-  :: Monad m
-  => RowDecoder a -> V.Vector Text -> Stream m (V.Vector Record) -> Stream m (V.Vector (Either DecodeError a))
-decodeChunkStreamEither decoder cols = fmap (V.map (decodeRow decoder cols))
-
--- | Decode each chunk of records, short-circuiting the chunk and throwing
--- 'DecodeError' on the first malformed row.
+-- | Compile a t'RowDecoder' once against @cols@ and decode each record in a
+-- stream, pairing per-row decode failures with the offending t'Record' instead
+-- of aborting the stream.
 --
--- Polymorphic in 'MonadThrow' so it composes inside both 'IO'\/'MonadIO'
--- stacks and pure @t'Database.Bolty.Bolty' :> es@ @effectful@ stacks.
+-- Schema-level failures (missing column names or out-of-range column indices in
+-- @cols@) are returned immediately in the outer @Left@, even before consuming
+-- the stream, matching 'Database.Bolty.Decode.decodeRowsEither'.
+decodeStreamEither
+  :: Monad m
+  => RowDecoder a
+  -> V.Vector Text
+  -> Stream m Record
+  -> Either DecodeError (Stream m (Either (Record, DecodeError) a))
+decodeStreamEither decoder cols recs = do
+  run <- compileRowDecoder decoder cols
+  Right $ fmap (\rec -> either (\err -> Left (rec, err)) Right (run rec)) recs
+
+-- | Compile a t'RowDecoder' once against @cols@ and decode each chunk of
+-- records, throwing t'DecodeError' immediately on schema mismatches (even on
+-- zero chunks) or short-circuiting the chunk on the first malformed row.
+--
+-- Polymorphic in t'MonadThrow' so it composes inside both 'IO' and
+-- t'Control.Monad.IO.Class.MonadIO' stacks as well as pure
+-- @t'Database.Bolty.Bolty' :> es@ @effectful@ stacks.
 decodeChunkStream
   :: MonadThrow m
   => RowDecoder a -> V.Vector Text -> Stream m (V.Vector Record) -> Stream m (V.Vector a)
-decodeChunkStream decoder cols = Stream.mapM (V.mapM (decodeOrThrowM decoder cols))
+decodeChunkStream decoder cols chunks = case compileRowDecoder decoder cols of
+  Left err  -> Stream.concatEffect (MC.throwM err)
+  Right run -> Stream.mapM (either MC.throwM pure . V.mapM run) chunks
 
--- | Decode a single record, throwing 'DecodeError' via 'MonadThrow' on failure.
-decodeOrThrowM :: MonadThrow m => RowDecoder a -> V.Vector Text -> Record -> m a
-decodeOrThrowM decoder columns = either MC.throwM pure . decodeRow decoder columns
+-- | Compile a t'RowDecoder' once against @cols@ and decode each chunk of
+-- records into @V.Vector ('Either' (t'Record', t'DecodeError') a)@ so callers
+-- can inspect or log malformed rows without aborting the stream.
+--
+-- Schema-level failures are returned immediately in the outer @Left@, matching
+-- 'Database.Bolty.Decode.decodeRowsEither'.
+decodeChunkStreamEither
+  :: Monad m
+  => RowDecoder a
+  -> V.Vector Text
+  -> Stream m (V.Vector Record)
+  -> Either DecodeError (Stream m (V.Vector (Either (Record, DecodeError) a)))
+decodeChunkStreamEither decoder cols chunks = do
+  run <- compileRowDecoder decoder cols
+  Right $ fmap (V.map (\rec -> either (\err -> Left (rec, err)) Right (run rec))) chunks
 
 
 -- ---------------------------------------------------------------------------
@@ -142,16 +150,13 @@ decodeOrThrowM decoder columns = either MC.throwM pure . decodeRow decoder colum
 -- ---------------------------------------------------------------------------
 
 -- | Invoke an optional routing-table invalidation hook when an exception
--- represents a stale-routing Neo4j error ('isRoutingError' or
--- 'RoutingTableError'). Swallows synchronous hook errors so the original
--- failure is never masked.
+-- represents a stale-routing Neo4j error ('shouldInvalidateRouting').
+-- Swallows synchronous hook errors so the original failure is never masked.
 maybeInvalidateOnErr :: Maybe (IO ()) -> SomeException -> IO ()
 maybeInvalidateOnErr Nothing _ = pure ()
 maybeInvalidateOnErr (Just onInvalidate) e =
-  case fromException @Error e of
-    Just (RoutingTableError _)          -> void $ P.trySync onInvalidate
-    Just err | isRoutingError err       -> void $ P.trySync onInvalidate
-    _                                   -> pure ()
+  when (maybe False shouldInvalidateRouting (fromException @Error e)) $
+    void $ BI.trySync onInvalidate
 
 
 -- ---------------------------------------------------------------------------
@@ -169,60 +174,16 @@ data CursorState = CursorState
 
 type Cursor :: Type
 data Cursor = Cursor
-  { curConn         :: !Connection
+  { curConn         :: !BI.Connection
   , curCypher       :: !Text
-  , curParams       :: !(H.HashMap Text PS.Ps)
-  , curRunResp      :: !SuccessRun
+  , curParams       :: !(HM.HashMap Text PS.Ps)
+  , curRunResp      :: !BI.SuccessRun
   , curIsExplicit   :: !Bool
   , curFetchSize    :: !Int64
   , curStartNs      :: !Word64
   , curStateRef     :: !(IORef CursorState)
   , curOnRoutingErr :: !(Maybe (IO ()))
   }
-
--- | Send Bolt @RUN@ for a streaming query with explicit 'AccessMode' and
--- optional target database (used for auto-commit queries; inside an explicit
--- transaction the transaction's own @BEGIN@ mode and database apply).
-requestRunStreamWithModeDbIO
-  :: HasCallStack
-  => Connection -> AccessMode -> Maybe Text -> Text -> H.HashMap Text PS.Ps -> IO (SuccessRun, Bool)
-requestRunStreamWithModeDbIO conn accessMode Nothing cypher params =
-  requestRunStreamWithModeIO conn accessMode cypher params
-requestRunStreamWithModeDbIO conn accessMode mDb@(Just _) cypher params =
-  mask $ \restore -> do
-    st <- P.getState conn
-    P.requireStateIO conn [Ready, TXready] "RUN"
-    let isExplicit = st == TXready
-        request = if isExplicit
-          then RRunExplicitTransaction $ RunExplicitTransaction cypher params defaultRunExtra
-          else RRunAutoCommitTransaction $
-                 RunAutoCommitTransaction cypher params V.empty Nothing H.empty accessMode mDb Nothing
-    response <- restore (P.sendRequestIO conn.rawConnection conn.timeout_milliseconds request
-                         >> P.receiveResponseIO conn.rawConnection conn.timeout_milliseconds)
-                  `onException` P.setState conn Defunct
-    case response of
-      RSuccess meta -> do
-        P.setState conn $ if isExplicit then TXready else Streaming
-        case makeResponseRunAutoCommitTransaction meta of
-          Left err -> do
-            P.setState conn Defunct
-            throwIO $ WrongMessageFormat err
-          Right v  -> pure (v, isExplicit)
-      RIgnored -> handleFailedOrIgnored restore conn isExplicit ResponseErrorIgnored
-      RFailure Failure{code, message} ->
-        handleFailedOrIgnored restore conn isExplicit (ResponseErrorFailure code message)
-      RRecord _ -> do
-        P.setState conn Defunct
-        throwIO ResponseErrorRecords
-  where
-    handleFailedOrIgnored :: (forall x. IO x -> IO x) -> Connection -> Bool -> Error -> IO (SuccessRun, Bool)
-    handleFailedOrIgnored restore c isExplicit err = do
-      P.setState c Failed
-      unless isExplicit $ restore (P.safeReset c)
-      throwIO err
-
-openCursor :: HasCallStack => Maybe Int64 -> Connection -> Text -> H.HashMap Text PS.Ps -> IO Cursor
-openCursor mFetchSize conn = openCursorWithModeDb mFetchSize conn WriteAccess Nothing Nothing
 
 validateFetchSize :: Text -> Int64 -> IO ()
 validateFetchSize label n
@@ -232,12 +193,12 @@ validateFetchSize label n
 openCursorWithModeDb
   :: HasCallStack
   => Maybe Int64
-  -> Connection
+  -> BI.Connection
   -> AccessMode
   -> Maybe Text
   -> Maybe (IO ())
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> IO Cursor
 openCursorWithModeDb mFetchSize conn accessMode mDb mOnRouteErr cypher params = do
   let fetchSz = fromMaybe conn.fetchSize mFetchSize
@@ -246,15 +207,15 @@ openCursorWithModeDb mFetchSize conn accessMode mDb mOnRouteErr cypher params = 
         Just _  -> "StreamOptions soFetchSize"
         Nothing -> "Connection fetchSize"
   t0 <- getMonotonicTimeNSec
-  runRes <- P.trySync $ do
+  runRes <- BI.trySync $ do
     validateFetchSize fsLabel fetchSz
-    requestRunStreamWithModeDbIO conn accessMode mDb cypher params
+    BI.requestRunStreamWithModeDbIO conn accessMode mDb cypher params
   (runResp, isExplicit) <- case runRes of
     Right v -> pure v
     Left err -> do
       t1 <- getMonotonicTimeNSec
       maybeInvalidateOnErr mOnRouteErr err
-      fireErrorLogger conn cypher params err (t1 - t0)
+      BI.fireErrorLogger conn cypher params err (t1 - t0)
       throwIO err
   ref <- newIORef CursorState
     { csHasMore = True
@@ -275,38 +236,11 @@ openCursorWithModeDb mFetchSize conn accessMode mDb mOnRouteErr cypher params = 
     , curOnRoutingErr = mOnRouteErr
     }
 
--- | Fire 'queryLogger' and 'notificationHandler' independently, swallowing
--- synchronous callback exceptions from each hook so a throwing 'queryLogger'
--- never prevents 'notificationHandler' from running (async exceptions still
--- propagate).
-fireStreamHooks
-  :: Connection
-  -> Text
-  -> H.HashMap Text PS.Ps
-  -> SuccessRun
-  -> Int
-  -> QueryMeta
-  -> Word64
-  -> IO ()
-fireStreamHooks Connection{queryLogger, notificationHandler} cypher params runResp rowCount infos clientNs = do
-  forM_ queryLogger $ \logger ->
-    void $ P.trySync $
-      logger QueryLog
-        { qlCypher      = cypher
-        , qlParameters  = params
-        , qlRowCount    = rowCount
-        , qlServerFirst = successTFirst runResp
-        , qlServerLast  = t_last infos
-        , qlClientTime  = fromIntegral clientNs / 1_000_000
-        } infos
-  forM_ notificationHandler $ \handler ->
-    V.mapM_ (\notif -> void $ P.trySync (handler notif)) (parsedNotifications infos)
-
 -- | Pull the next non-empty batch from the cursor, or 'Nothing' when exhausted.
 -- Masked around wire completion and @curStateRef@ updates so an async exception
 -- arriving right after the final batch cannot leave @curStateRef@ open and
 -- trigger a spurious @DISCARD@ on an already-closed server cursor.
--- Wire I\/O inside 'requestPullBatchIO' remains interruptible under
+-- Wire I\/O inside 'BI.requestPullBatchIO' remains interruptible under
 -- @MaskedInterruptible@.
 pullNextChunk :: HasCallStack => Cursor -> IO (Maybe (V.Vector Record))
 pullNextChunk Cursor{curConn, curCypher, curParams, curRunResp, curIsExplicit, curFetchSize, curStartNs, curStateRef, curOnRoutingErr} =
@@ -316,15 +250,15 @@ pullNextChunk Cursor{curConn, curCypher, curParams, curRunResp, curIsExplicit, c
           if csClosed st || not (csHasMore st)
             then pure Nothing
             else do
-              pullRes <- P.trySync $
-                requestPullBatchIO curConn curFetchSize (successQid curRunResp) curIsExplicit
+              pullRes <- BI.trySync $
+                BI.requestPullBatchIO curConn curFetchSize (BI.successQid curRunResp) curIsExplicit
               (recs, hasMore, mMeta) <- case pullRes of
                 Right v -> pure v
                 Left err -> do
                   t1 <- getMonotonicTimeNSec
                   writeIORef curStateRef $! st { csHasMore = False, csError = Just err, csClosed = True }
                   maybeInvalidateOnErr curOnRoutingErr err
-                  restore $ fireErrorLogger curConn curCypher curParams err (t1 - curStartNs)
+                  restore $ BI.fireErrorLogger curConn curCypher curParams err (t1 - curStartNs)
                   throwIO err
               let !pulled' = csPulled st + V.length recs
               if hasMore
@@ -344,7 +278,7 @@ pullNextChunk Cursor{curConn, curCypher, curParams, curRunResp, curIsExplicit, c
                     }
                   forM_ mMeta $ \meta ->
                     restore $
-                      fireStreamHooks curConn curCypher curParams curRunResp pulled' meta (t1 - curStartNs)
+                      BI.fireStreamLogger curConn curCypher curParams curRunResp pulled' meta (t1 - curStartNs)
                   if V.null recs
                     then pure Nothing
                     else pure (Just recs)
@@ -366,7 +300,7 @@ closeCursorDetailed logErrors Cursor{curConn, curCypher, curParams, curRunResp, 
       Just err -> pure (Left err)
       Nothing  -> pure (Right (csMeta st))
     else do
-      connSt <- P.getState curConn
+      connSt <- BI.getState curConn
       let canDiscard = if curIsExplicit
             then connSt == TXready
             else connSt == Streaming
@@ -376,11 +310,11 @@ closeCursorDetailed logErrors Cursor{curConn, curCypher, curParams, curRunResp, 
             writeIORef curStateRef $! st { csHasMore = False, csError = Just err, csClosed = True }
             onState
             when logErrors $
-              fireErrorLogger curConn curCypher curParams err (t1 - curStartNs)
+              BI.fireErrorLogger curConn curCypher curParams err (t1 - curStartNs)
             pure (Left err)
       if canDiscard
         then do
-          res <- P.trySync $ requestDiscardIO curConn (successQid curRunResp) curIsExplicit
+          res <- BI.trySync $ BI.requestDiscardIO curConn (BI.successQid curRunResp) curIsExplicit
           case res of
             Right meta -> do
               t1 <- getMonotonicTimeNSec
@@ -389,18 +323,18 @@ closeCursorDetailed logErrors Cursor{curConn, curCypher, curParams, curRunResp, 
                 , csMeta    = Just meta
                 , csClosed  = True
                 }
-              fireStreamHooks curConn curCypher curParams curRunResp (csPulled st) meta (t1 - curStartNs)
+              BI.fireStreamLogger curConn curCypher curParams curRunResp (csPulled st) meta (t1 - curStartNs)
               pure (Right (Just meta))
             Left err ->
               finishErr err $ do
-                stAfter <- P.getState curConn
+                stAfter <- BI.getState curConn
                 unless curIsExplicit $
-                  when (stAfter == Streaming) $ P.setState curConn Defunct
+                  when (stAfter == Streaming) $ BI.setState curConn Defunct
                 maybeInvalidateOnErr curOnRoutingErr err
         else
           finishErr (toException (InvalidState connSt "DISCARD")) $
             when (curIsExplicit && connSt == TXstreaming) $
-              P.setState curConn Defunct
+              BI.setState curConn Defunct
 
 -- | Close the cursor cleanly on unwind, swallowing synchronous @DISCARD@
 -- errors and suppressing secondary @queryErrorLogger@ entries so
@@ -415,16 +349,14 @@ cursorResultStreamWithLift liftToM cur =
       recs :: Stream m Record
       recs   = Stream.unfoldMany (Unfold.unfoldr V.uncons) chunks
   in ResultStream
-       { rsFields  = successFields (curRunResp cur)
+       { rsFields  = BI.successFields (curRunResp cur)
        , rsChunks  = chunks
        , rsRecords = recs
        }
 
-cursorResultStream :: MonadIO m => Cursor -> ResultStream m
-cursorResultStream = cursorResultStreamWithLift liftIO
-
 -- | Bracketed query streaming parameterized by an @IO -> m@ lifting function
--- (@liftIO@ for 'MonadIO' callers, @unsafeEff_@ for pure @Bolty :> es@).
+-- (@liftIO@ for t'Control.Monad.IO.Class.MonadIO' callers, @unsafeEff_@ for
+-- pure @Bolty :> es@).
 -- Uses @generalBracket@ so both exceptions and monadic aborts
 -- (@ExceptT@\/@MaybeT@) deterministically discard the server cursor, while
 -- propagating real @DISCARD@ failures on normal callback completion instead
@@ -433,12 +365,12 @@ withQueryStreamWithLift
   :: (HasCallStack, MonadMask m)
   => (forall x. IO x -> m x)
   -> Maybe Int64
-  -> Connection
+  -> BI.Connection
   -> AccessMode
   -> Maybe Text
   -> Maybe (IO ())
   -> Text
-  -> H.HashMap Text PS.Ps
+  -> HM.HashMap Text PS.Ps
   -> (ResultStream m -> m a)
   -> m (a, QueryMeta)
 withQueryStreamWithLift liftToM mFetchSize conn accessMode mDb mOnRouteErr cypher params action = do
@@ -453,79 +385,3 @@ withQueryStreamWithLift liftToM mFetchSize conn accessMode mDb mOnRouteErr cyphe
     Right (Just meta) -> pure (a, meta)
     Left err          -> MC.throwM err
     Right Nothing     -> MC.throwM $ WrongMessageFormat "Stream closed without final QueryMeta"
-
-
--- ---------------------------------------------------------------------------
--- Low-level streaming (backwards-compatible)
--- ---------------------------------------------------------------------------
-
--- | Low-level stream of records from an in-progress Bolt @PULL@.
---
--- Expects the connection to be in @Streaming@ (e.g. after a low-level
--- auto-commit @RUN@ via 'Database.Bolty.Connection.requestRunStreamWithModeIO')
--- or @TXstreaming@ state (after a raw explicit-transaction @RUN@). Throws
--- 'WrongMessageFormat' if @conn.fetchSize@ is @0@ or @< -1@, and 'InvalidState'
--- if the connection is in another state.
---
--- Caveats (prefer 'Database.Bolty.Streamly.withQueryStream' for new code):
---
--- * Sends the first Bolt @PULL@ eagerly in 'IO' before returning the stream;
---   abandoning the stream or stopping early (e.g. @Stream.take@) does __not__
---   send @DISCARD@ and leaves unread @RECORD@ frames on the socket.
--- * Does __not__ fire @queryLogger@, @queryErrorLogger@, or @notificationHandler@.
--- * On @RFailure@\/@RIgnored@, auto-commit @Streaming@ connections run @RESET@
---   back to @Ready@, while @TXstreaming@ connections stay @Failed@ without
---   @RESET@; wire exceptions mark the connection @Defunct@ (preserving
---   @Disconnected@).
-pullStream :: HasCallStack => Connection -> IO (Stream IO Record)
-pullStream conn = do
-  let fs = conn.fetchSize
-  validateFetchSize "PULL fetchSize" fs
-  P.requireStateIO conn [Streaming, TXstreaming] "PULL"
-  P.flushIO conn $ RPull Pull { n = fs, qid = Nothing }
-  pure $ Stream.unfoldrM (\() -> step conn) ()
-  where
-    markDefunctIfOpen :: Connection -> IO ()
-    markDefunctIfOpen c = do
-      st <- P.getState c
-      when (st /= Disconnected) $ P.setState c Defunct
-
-    failPull :: (forall x. IO x -> IO x) -> Connection -> Error -> IO a
-    failPull restore c err = do
-      st <- P.getState c
-      P.setState c Failed
-      unless (st == TXstreaming) $ restore (P.safeReset c)
-      throwIO err
-
-    step :: HasCallStack => Connection -> IO (Maybe (Record, ()))
-    step c = mask $ \restore ->
-      let go = do
-            response <- restore (P.fetchIO c) `onException` markDefunctIfOpen c
-            case response of
-              RRecord record ->
-                pure $ Just (record, ())
-
-              RSuccess meta -> do
-                let hasMore = case H.lookup "has_more" meta of
-                                Just hm -> case PS.fromPs hm of
-                                  Success True -> True
-                                  _            -> False
-                                Nothing -> False
-                if hasMore
-                  then do
-                    restore (P.flushIO c $ RPull Pull { n = c.fetchSize, qid = Nothing })
-                      `onException` markDefunctIfOpen c
-                    go
-                  else do
-                    st <- P.getState c
-                    P.setState c $ case st of
-                      TXstreaming -> TXready
-                      _           -> Ready
-                    pure Nothing
-
-              RIgnored ->
-                failPull restore c ResponseErrorIgnored
-
-              RFailure Failure{code, message} ->
-                failPull restore c (ResponseErrorFailure code message)
-      in go

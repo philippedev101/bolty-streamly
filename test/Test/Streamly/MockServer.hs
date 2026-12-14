@@ -8,35 +8,32 @@ module Test.Streamly.MockServer
   , mkRoutingTableResp
   ) where
 
-import           Control.Concurrent              (MVar, ThreadId, forkIO, forkIOWithUnmask,
-                                                  killThread, newEmptyMVar, putMVar, readMVar,
-                                                  takeMVar, tryPutMVar)
-import           Control.Exception               (Exception, IOException, SomeAsyncException,
-                                                  SomeException, bracket, fromException, mask_,
-                                                  throwIO, try, uninterruptibleMask_)
-import           Control.Monad                   (void)
-import qualified Control.Monad.Catch             as MC
-import qualified Data.ByteString                 as BS
-import           Data.Default                    (def)
-import qualified Data.HashMap.Lazy               as H
-import           Data.Int                        (Int64)
-import           Data.IORef                      (atomicModifyIORef', newIORef, readIORef)
-import           Data.Kind                       (Type)
-import           Data.PackStream                 (pack, unpack')
-import           Data.PackStream.Ps              (PackStream(..), Ps(..))
-import qualified Data.Text                       as T
-import qualified Data.Vector                     as V
-import           Data.Word                       (Word16, Word8)
-import qualified Network.Socket                  as NS
-import qualified Network.Socket.ByteString       as NSB
-import           System.IO.Error                 (isUserError)
-import qualified Validation                      as Val
+import           Control.Concurrent        (MVar, ThreadId, forkIO, forkIOWithUnmask, killThread,
+                                            newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar)
+import           Control.Exception         (Exception, IOException, SomeAsyncException,
+                                            SomeException, bracket, fromException, mask_, throwIO,
+                                            try, uninterruptibleMask_)
+import           Control.Monad             (void)
+import qualified Control.Monad.Catch       as MC
+import qualified Data.ByteString           as BS
+import           Data.Default              (def)
+import qualified Data.HashMap.Strict       as HM
+import           Data.Int                  (Int64)
+import           Data.IORef                (atomicModifyIORef', newIORef, readIORef)
+import           Data.Kind                 (Type)
+import           Data.PackStream           (PackStream(..), Ps(..), pack, renderPackStreamError,
+                                            unpack')
+import qualified Data.Text                 as T
+import qualified Data.Vector               as V
+import           Data.Word                 (Word16, Word8)
+import qualified Network.Socket            as NS
+import qualified Network.Socket.ByteString as NSB
+import           System.IO.Error           (isUserError)
+import qualified Validation                as Val
 
-import           Database.Bolty                  (Config(..), ValidatedConfig, validateConfig)
-import           Database.Bolty.Connection.Pipe  (chunkMessage)
-import           Database.Bolty.Logging          (QueryErrorLog, QueryLog)
-import           Database.Bolty.Message.Response (QueryMeta, Response(..))
-import           Database.Bolty.Notification     (Notification)
+import           Database.Bolty            (Config(..), Notification, QueryErrorLog, QueryLog,
+                                            QueryMeta, ValidatedConfig, validateConfig)
+import           Database.Bolty.Internal   (Response(..), chunkMessage)
 
 
 type MockServerError :: Type
@@ -85,7 +82,7 @@ recvBoltMsg sock = readChunks []
                       else case unpack' payload of
                         Right (PsStructure tag fs) -> pure (Right (Just (tag, fs)))
                         Right other                -> pure (Left ("MockServer: expected PsStructure, got " <> show other))
-                        Left err                   -> pure (Left ("MockServer: PackStream unpack failed: " <> T.unpack err))
+                        Left err                   -> pure (Left ("MockServer: PackStream unpack failed: " <> T.unpack (renderPackStreamError err)))
                else do
                  mBody <- recvExact sock sz
                  case mBody of
@@ -218,14 +215,14 @@ mkLoopbackConfig p tout mLog mErrLog mNotif =
 
 mkRoutingTableResp :: Int64 -> [T.Text] -> [T.Text] -> [T.Text] -> Response
 mkRoutingTableResp ttlSecs rtrs rdrs wrts =
-  let roleEntry role addrs = PsDictionary $ H.fromList
+  let roleEntry role addrs = PsDictionary $ HM.fromList
         [ ("role", PsString role)
         , ("addresses", PsList (V.fromList (map PsString addrs)))
         ]
       servers = [roleEntry "ROUTE" rtrs | not (null rtrs)]
              <> [roleEntry "READ" rdrs | not (null rdrs)]
              <> [roleEntry "WRITE" wrts | not (null wrts)]
-  in RSuccess $ H.singleton "rt" $ PsDictionary $ H.fromList
+  in RSuccess $ HM.singleton "rt" $ PsDictionary $ HM.fromList
        [ ("ttl", toPs ttlSecs)
        , ("db", PsString "neo4j")
        , ("servers", PsList (V.fromList servers))

@@ -1,43 +1,43 @@
 module Main (main) where
 
-import           Test.Sandwich                   hiding ((:>))
+import           Test.Sandwich                  hiding ((:>))
 
-import           Control.Exception               (SomeException, bracket, finally, try)
-import           Control.Monad                   (void)
-import           Control.Monad.IO.Class          (liftIO)
-import           Data.Default                    (def)
-import qualified Data.HashMap.Lazy               as H
-import           Data.Int                        (Int64)
-import           Data.IORef                      (atomicModifyIORef', newIORef, readIORef, writeIORef)
-import           Data.Maybe                      (fromMaybe)
-import qualified Data.PackStream.Ps              as PS
-import qualified Data.Text                       as T
-import qualified Data.Vector                     as V
-import           Data.Word                       (Word16)
-import           Effectful                       (Eff, runEff, (:>))
-import qualified Effectful.State.Static.Local    as EState
-import qualified Streamly.Data.Fold              as Fold
-import qualified Streamly.Data.Stream            as Stream
-import           System.Environment              (lookupEnv)
-import           Text.Read                       (readMaybe)
-import qualified Validation                      as Val
+import           Control.Exception              (SomeException, bracket, finally, try)
+import           Control.Monad                  (void)
+import           Control.Monad.IO.Class         (liftIO)
+import           Data.Default                   (def)
+import qualified Data.HashMap.Strict            as HM
+import           Data.Int                       (Int64)
+import           Data.IORef                     (atomicModifyIORef', newIORef, readIORef, writeIORef)
+import           Data.Maybe                     (fromMaybe)
+import qualified Data.PackStream.Ps             as PS
+import qualified Data.Text                      as T
+import qualified Data.Vector                    as V
+import           Data.Word                      (Word16)
+import           Effectful                      (Eff, runEff, (:>))
+import qualified Effectful.State.Static.Local   as EState
+import qualified Streamly.Data.Fold             as Fold
+import qualified Streamly.Data.Stream           as Stream
+import           System.Environment             (lookupEnv)
+import           Text.Read                      (readMaybe)
+import qualified Validation                     as Val
 
-import           Database.Bolty                  (AccessMode(..), BoltPool, Bolty, Config(..),
-                                                  Connection, DecodeError(..), Error(..),
-                                                  PoolConfig(..), PoolCounters(..), QueryErrorLog(..),
-                                                  QueryLog(..), QueryMeta(..), QueryStats(..),
-                                                  Routing(..), RoutingPool, RoutingPoolConfig(..),
-                                                  Scheme(..), SessionConfig(..), ValidatedConfig,
-                                                  close, connect, createPool, createRoutingPool,
-                                                  createRoutingSession, createSession,
-                                                  defaultPoolConfig, defaultRoutingPoolConfig,
-                                                  defaultSessionConfig, destroyPool,
-                                                  destroyRoutingPool, field, getLastBookmarks, int64,
-                                                  poolCounters, queryOneWith, runBolt, runBolty,
-                                                  validateConfig, withBoltTransaction)
-import           Database.Bolty.Connection       (queryIO, requestRunStreamWithModeIO)
-import qualified Database.Bolty.Connection.Type  as CT
-import           Database.Bolty.Notification     (Notification(..))
+import           Database.Bolty                 (AccessMode(..), BoltPool, Bolty, Config(..),
+                                                 Connection, DecodeError(..), Error(..),
+                                                 Notification(..), PoolConfig(..), PoolCounters(..),
+                                                 QueryErrorLog(..), QueryLog(..), QueryMeta(..),
+                                                 QueryStats(..), Routing(..), RoutingPool,
+                                                 RoutingPoolConfig(..), Scheme(..),
+                                                 SessionConfig(..), TxConfig(..), TxDecision(..),
+                                                 TxOutcome(..), ValidatedConfig, close, connect,
+                                                 createPool, createRoutingPool,
+                                                 createRoutingSession, createSession,
+                                                 defaultPoolConfig, defaultRoutingPoolConfig,
+                                                 defaultSessionConfig, defaultTxConfig, destroyPool,
+                                                 destroyRoutingPool, field, getLastBookmarks, int64,
+                                                 poolCounters, queryOneWith, runBolt, runBolty,
+                                                 validateConfig, withBoltTransaction)
+import qualified Database.Bolty.Internal        as BI
 import           Database.Bolty.Streamly
 
 
@@ -91,7 +91,7 @@ withRoutingPool mkCfg rpc action = do
 
 withCleanLabel :: IO Config -> T.Text -> (T.Text -> IO a) -> IO a
 withCleanLabel mkCfg lbl action = do
-  let cleanup = withConn mkCfg (\c -> void $ queryIO c ("MATCH (n:" <> lbl <> ") DETACH DELETE n"))
+  let cleanup = withConn mkCfg (\c -> void $ BI.queryIO c ("MATCH (n:" <> lbl <> ") DETACH DELETE n"))
   cleanup
   action lbl `finally` cleanup
 
@@ -102,15 +102,12 @@ withCleanLabel mkCfg lbl action = do
 
 versionStreamingSuite :: String -> IO Config -> TopSpec
 versionStreamingSuite label mkCfg = describe (label <> " - Core streaming") $ do
-  it "streams rows, multi-batch chunks, parameters, early DISCARD, and queryStreamAs DecodeError cleanup" $ liftIO $ do
+  it "streams rows, multi-batch chunks, parameters, early DISCARD, compiled MissingField, and DecodeError cleanup" $ liftIO $ do
     withConn mkCfg $ \conn -> do
-      -- Basic queryStream + queryStreamP
-      s1 <- queryStream conn "UNWIND [1, 2, 3] AS n RETURN n"
-      r1 <- Stream.fold Fold.toList (decodeStream (field "n" int64) (V.singleton "n") s1)
-      r1 `shouldBe` [1, 2, 3]
-
-      s2 <- queryStreamP conn "UNWIND range(1, $max) AS n RETURN n" (H.singleton "max" (PS.PsInteger 10))
-      r2 <- Stream.fold Fold.toList (decodeStream (field "n" int64) (V.singleton "n") s2)
+      -- Parameterized withQueryStream
+      (r2, _) <- withQueryStream defaultStreamOptions conn
+        "UNWIND range(1, $max) AS n RETURN n" (HM.singleton "max" (PS.PsInteger 10)) $ \rs ->
+          Stream.fold Fold.toList (decodeStream (field "n" int64) (rsFields rs) (rsRecords rs))
       r2 `shouldBe` [1 .. 10]
 
       -- withQueryStream multi-batch chunks + QueryMeta
@@ -129,15 +126,24 @@ versionStreamingSuite label mkCfg = describe (label <> " - Core streaming") $ do
           Stream.fold Fold.toList (Stream.take 3 (decodeStream (field "n" int64) (rsFields rs) (rsRecords rs)))
       taken `shouldBe` [1, 2, 3]
 
-      -- queryStreamAs throws TypeMismatch mid-stream (fetchSize=2 leaves has_more=True so DISCARD genuinely fires)
-      let smallConn = conn { CT.fetchSize = 2 }
-      sBad <- queryStreamAs (field "x" int64) smallConn "UNWIND [1, 'oops', 3, 4, 5] AS x RETURN x"
-      try @DecodeError (Stream.fold Fold.toList sBad) >>= \case
-        Left (TypeMismatch _ _) -> pure ()
-        other -> expectationFailure ("Expected TypeMismatch, got: " <> show other)
+      -- Zero-row query with typo in column name fails fast with MissingField and discards cleanly
+      try @DecodeError (withQueryStream defaultStreamOptions conn
+        "UNWIND [] AS n RETURN n" mempty (\rs ->
+          Stream.fold Fold.toList (decodeStream (field "typo" int64) (rsFields rs) (rsRecords rs)))) >>= \case
+            Left (MissingField "typo") -> pure ()
+            other -> expectationFailure ("Expected MissingField, got: " <> show other)
+
+      -- Mid-stream TypeMismatch (fetchSize=2 leaves has_more=True so DISCARD genuinely fires)
+      try @DecodeError (withQueryStream (StreamOptions (Just 2)) conn
+        "UNWIND [1, 'oops', 3, 4, 5] AS x RETURN x" mempty (\rs ->
+          Stream.fold Fold.toList (decodeStream (field "x" int64) (rsFields rs) (rsRecords rs)))) >>= \case
+            Left (TypeMismatch _ _) -> pure ()
+            other -> expectationFailure ("Expected TypeMismatch, got: " <> show other)
+
       -- Follow-up query proves connection stayed healthy after DecodeError DISCARD
-      sAfter <- queryStreamAs (field "ok" int64) conn "RETURN 99 AS ok"
-      Stream.fold Fold.toList sAfter >>= (`shouldBe` [99])
+      (rAfter, _) <- withQueryStream defaultStreamOptions conn "RETURN 99 AS ok" mempty $ \rs ->
+        Stream.fold Fold.toList (decodeStream (field "ok" int64) (rsFields rs) (rsRecords rs))
+      rAfter `shouldBe` [99]
 
   it "withBoltStream works inside pure (Bolty :> es, State Int :> es) without IOE and interleaves secondary queries via qid" $ liftIO $ do
     withConn mkCfg $ \conn -> do
@@ -147,7 +153,7 @@ versionStreamingSuite label mkCfg = describe (label <> " - Core streaming") $ do
               Stream.fold
                 (Fold.foldlM' (\acc x -> do
                   EState.modify @Int (+ 1)
-                  eDouble <- queryOneWith (field "d" int64) "RETURN $x * 2 AS d" (H.singleton "x" (PS.toPs x))
+                  eDouble <- queryOneWith (field "d" int64) "RETURN $x * 2 AS d" (HM.singleton "x" (PS.toPs x))
                   let d = either (const (-1)) id eDouble
                   pure (acc <> [(x, d)])) (pure []))
                 (decodeStream (field "n" int64) (rsFields rs) (rsRecords rs))
@@ -155,19 +161,7 @@ versionStreamingSuite label mkCfg = describe (label <> " - Core streaming") $ do
       pairs `shouldBe` [(1, 2), (2, 4), (3, 6), (4, 8)]
       counted `shouldBe` 4
 
-  it "low-level pullStream streams multi-batch PULL and leaves connection Ready" $ liftIO $ do
-    withConn mkCfg $ \conn -> do
-      -- fetchSize = 5 on 15 rows forces 3 real Bolt PULL batches
-      let smallConn = conn { CT.fetchSize = 5 }
-      _ <- requestRunStreamWithModeIO smallConn ReadAccess "UNWIND range(1, 15) AS n RETURN n" mempty
-      s <- pullStream smallConn
-      rows <- Stream.fold Fold.toList s
-      length rows `shouldBe` 15
-      -- Connection is back in Ready state
-      r <- runBolt conn $ queryOneWith (field "ok" int64) "RETURN 1 AS ok" mempty
-      r `shouldBe` Right 1
-
-  it "writeBatches and writeBatchesP ingest streams in batches and reject batchSize <= 0" $ liftIO $ do
+  it "writeBatches, writeBatchesP, writeBoltBatches, and writeBoltBatchesP ingest streams in batches and reject batchSize <= 0" $ liftIO $ do
     withCleanLabel mkCfg "StreamlyBatchLive" $ \lbl ->
       withConn mkCfg $ \conn -> do
         try @Error (writeBatches 0 conn "RETURN 1" "batch" Stream.nil) >>= \case
@@ -177,15 +171,29 @@ versionStreamingSuite label mkCfg = describe (label <> " - Core streaming") $ do
         n <- writeBatchesP 3 conn
                ("UNWIND $batch AS x CREATE (:" <> lbl <> " {v: x, tag: $tag})")
                "batch"
-               (H.singleton "tag" (PS.PsString "ok"))
+               (HM.singleton "tag" (PS.PsString "ok"))
                (Stream.fromList (map PS.toPs ([1 .. 7] :: [Int64])))
         n `shouldBe` 7
 
-        cnt <- runBolt conn $
-          queryOneWith (field "c" int64) ("MATCH (n:" <> lbl <> " {tag: 'ok'}) RETURN count(n) AS c") mempty
-        cnt `shouldBe` Right 7
+        let boltIngest :: (Bolty :> es, EState.State Int :> es) => Eff es Int
+            boltIngest = withBoltTransaction $ do
+              a <- writeBoltBatches 2 ("UNWIND $batch AS x CREATE (:" <> lbl <> " {v: x, tag: 'eff'})") "batch"
+                     (Stream.fromList (map PS.toPs ([8, 9, 10] :: [Int64])))
+              EState.modify @Int (+ a)
+              b <- writeBoltBatchesP 2 ("UNWIND $batch AS x CREATE (:" <> lbl <> " {v: x, tag: $tag})") "batch"
+                     (HM.singleton "tag" (PS.PsString "eff"))
+                     (Stream.fromList (map PS.toPs ([11, 12] :: [Int64])))
+              EState.modify @Int (+ b)
+              pure (a + b)
+        (nEff, counted) <- runEff . EState.runState (0 :: Int) . runBolty conn $ boltIngest
+        nEff `shouldBe` 5
+        counted `shouldBe` 5
 
-  it "pool and direct-session streaming (including bookmarks, early DISCARD commit, rollback on exception, and tolerant Either decode)" $ liftIO $ do
+        cnt <- runBolt conn $
+          queryOneWith (field "c" int64) ("MATCH (n:" <> lbl <> ") RETURN count(n) AS c") mempty
+        cnt `shouldBe` Right 12
+
+  it "pool and direct-session streaming (including TxConfig, TxOutcome, bookmarks, early DISCARD commit, rollback, and tolerant Either decode)" $ liftIO $ do
     -- Pool streaming & pool counters
     withPool mkCfg (defaultPoolConfig { maxConnections = 2 }) $ \pool -> do
       (xs, _) <- withPoolStream (StreamOptions (Just 4)) pool "UNWIND range(1, 10) AS n RETURN n" mempty $ \rs ->
@@ -196,17 +204,20 @@ versionStreamingSuite label mkCfg = describe (label <> " - Core streaming") $ do
       ys `shouldBe` [1, 2]
       poolCounters pool >>= (\c -> pcActive c `shouldBe` 0)
 
-      -- Tolerant Either decoding on pool stream
-      mixed <- Stream.fold Fold.toList $
-        poolStreamPAsEither (field "x" int64) pool "UNWIND [1, 'bad', 3] AS x RETURN x" mempty
+      -- Tolerant decodeStreamEither on pool stream
+      (mixed, _) <- withPoolStream defaultStreamOptions pool "UNWIND [1, 'bad', 3] AS x RETURN x" mempty $ \rs ->
+        case decodeStreamEither (field "x" int64) (rsFields rs) (rsRecords rs) of
+          Left err -> fail (show err)
+          Right s  -> Stream.fold Fold.toList s
       case mixed of
-        [Right 1, Left (TypeMismatch _ _), Right 3] -> pure ()
-        other -> expectationFailure ("Unexpected poolStreamPAsEither result: " <> show other)
+        [Right 1, Left (_, TypeMismatch _ _), Right 3] -> pure ()
+        other -> expectationFailure ("Unexpected decodeStreamEither result: " <> show other)
 
       -- Direct session streaming: write with fetchSize=1 + take 2 (real DISCARD before COMMIT) -> bookmark -> read
       withCleanLabel mkCfg "StreamlyDirectSessLive" $ \lbl -> do
         sess <- createSession pool defaultSessionConfig
-        (created, meta) <- withSessionStream (StreamOptions (Just 1)) sess WriteAccess
+        (created, meta) <- withSessionStreamConfig (StreamOptions (Just 1)) sess
+          (defaultTxConfig { txMode = WriteAccess, txMetadata = HM.singleton "op" (PS.PsString "stream-test") })
           ("UNWIND [1, 2, 3] AS n CREATE (:" <> lbl <> " {v: n}) RETURN n") mempty $ \rs ->
             Stream.fold Fold.toList (Stream.take 2 (decodeStream (field "n" int64) (rsFields rs) (rsRecords rs)))
         created `shouldBe` [1, 2]
@@ -220,6 +231,21 @@ versionStreamingSuite label mkCfg = describe (label <> " - Core streaming") $ do
           ("MATCH (n:" <> lbl <> ") RETURN n.v AS v ORDER BY v") mempty $ \rs ->
             Stream.fold Fold.toList (decodeStream (field "v" int64) (rsFields rs) (rsRecords rs))
         readBack `shouldBe` [1, 2, 3]
+
+        -- Explicit RollbackTx via withSessionStreamOutcome leaves 0 nodes persisted
+        withCleanLabel mkCfg "StreamlySessOutcomeRb" $ \rbLbl -> do
+          outRb <- withSessionStreamOutcome (StreamOptions (Just 1)) sess defaultTxConfig
+            ("UNWIND [1, 2, 3] AS n CREATE (:" <> rbLbl <> " {v: n}) RETURN n") mempty $ \rs -> do
+              takenRows <- Stream.fold Fold.toList (Stream.take 2 (decodeStream (field "n" int64) (rsFields rs) (rsRecords rs)))
+              pure (takenRows, RollbackTx)
+          case outRb of
+            TxRolledBack ([1, 2], _) -> pure ()
+            other -> expectationFailure ("Expected TxRolledBack [1, 2], got: " <> show other)
+          (rbCount, _) <- withSessionStream defaultStreamOptions sess ReadAccess
+            ("MATCH (n:" <> rbLbl <> ") RETURN count(n) AS c") mempty $ \rs ->
+              Stream.fold Fold.toList (decodeStream (field "c" int64) (rsFields rs) (rsRecords rs))
+          rbCount `shouldBe` [0]
+          poolCounters pool >>= (\c -> pcActive c `shouldBe` 0)
 
         -- Exception inside withSessionStream callback rolls back cleanly (0 nodes persisted)
         withCleanLabel mkCfg "StreamlySessRollbackLive" $ \rbLbl -> do
@@ -252,7 +278,7 @@ routingSuite = describe "Neo4j 5.26 LTS - Routing & routed session streaming" $ 
         try @Error (withRoutingStream defaultStreamOptions rp ReadAccess ("CREATE (:" <> lbl <> ") RETURN 1 AS n") mempty (\rs -> Stream.fold Fold.drain (rsRecords rs))) >>= \case
           Left (ResponseErrorFailure code _)
             | T.isInfixOf "AccessMode" code || T.isInfixOf "Forbidden" code -> pure ()
-          other -> expectationFailure ("Expected AccessMode error on read-only routingStream, got: " <> show other)
+          other -> expectationFailure ("Expected AccessMode error on read-only withRoutingStream, got: " <> show other)
         cnt <- withConn neo4j5Config (\c -> runBolt c $ queryOneWith (field "c" int64) ("MATCH (n:" <> lbl <> ") RETURN count(n) AS c") mempty)
         cnt `shouldBe` Right 0
 
